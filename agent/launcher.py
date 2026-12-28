@@ -5,10 +5,12 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 from . import dataset
 from . import eval as mini_eval
+from .inference import Inference
 from .pi import configure, preflight
 from .server import Server, require_t4, server_env
 from .state import import_project, restore, snapshot
@@ -21,6 +23,7 @@ class Session:
         self.runtime = work / "runtime"
         self.state = state or work / "state"
         self.server = self.term = None
+        self.relay = None
         self.dataset = None
         self.version = None
 
@@ -30,6 +33,9 @@ class Session:
                 self.term.close()
                 self.term = None
         finally:
+            if self.relay:
+                self.relay.close()
+                self.relay = None
             if self.server:
                 self.server.stop()
                 self.server = None
@@ -91,15 +97,26 @@ class Session:
             subprocess.run([binary, "--version"], env=server_env(binary), timeout=15, check=True)
             if any(inputs.rglob("model-v2.json")):
                 print("Verified", models(inputs, speculative))
-            preflight(*configure(self.runtime, self.state, 1, **options))
+            config = configure(self.runtime, self.state, 1, **options)
+            preflight(*config)
+            print(
+                "Pi bash", "isolated" if "bash" in config[2]["KA_TOOLS"].split(",") else "disabled"
+            )
+            if options["web"]:
+                from .web import check
+
+                check(self.state / "agent/mcp.json")
             print("Pi, Guard, extensions, SQLite FTS5 ready")
             return
         paths = models(inputs, speculative)
         if action == "chat":
             self.load_state(ref, archive, project)
-        self.server = Server(binary, paths, self.output / "llama.log")
+        self.server = Server(
+            binary, paths, self.output / "llama.log", inference=options["inference"]
+        )
         config = configure(self.runtime, self.state, self.server.port, **options)
         preflight(*config)
+        options["bash"] = "required" if "bash" in config[2]["KA_TOOLS"].split(",") else "off"
         try:
             self.server.start()
             if action == "eval":
@@ -134,6 +151,10 @@ def launch(
     mcp=True,
     state_dataset=None,
     web=None,
+    tavily_key=False,
+    bash="auto",
+    dependencies=None,
+    inference=None,
     inputs=Path("/kaggle/input"),
     output=Path("/kaggle/working"),
 ):
@@ -145,19 +166,42 @@ def launch(
         prepare_runtime(output / "runtime")
         print("RUNTIME READY")
     elif action in ("chat", "eval", "doctor"):
-        if action != "chat" and (archive or project or state_dataset or web):
-            raise ValueError("STATE_DATASET, WEB, RESTORE and PROJECT are for chat only")
+        if type(tavily_key) is not bool:
+            raise ValueError("TAVILY_KEY must be True or False. Put the key in Kaggle Secrets.")
+        if tavily_key and not web:
+            raise ValueError("Set WEB to https://api.tavily.com to use TAVILY_API_KEY")
+        if (action != "chat" and (archive or project or state_dataset)) or (
+            action == "eval" and web
+        ):
+            raise ValueError("State inputs require chat. WEB requires chat or doctor.")
+        profile = asdict(Inference(**(inference or {})))
+        print("Inference", profile)
         # Pi session and Shake references can contain absolute paths.
         state = Path(tempfile.gettempdir()) / "kaggle-agent-state-v2" if action == "chat" else None
         work = Path(tempfile.mkdtemp(prefix="ka-"))
         session = Session(work, output, revision, state)
-        options = {"mode": mode, "shake": shake, "memory": memory, "mcp": mcp, "web": web}
+        options = {
+            "mode": mode,
+            "shake": shake,
+            "memory": memory,
+            "mcp": mcp,
+            "web": web,
+            "bash": bash,
+            "dependencies": str(dependencies) if dependencies else None,
+            "inference": profile,
+        }
         try:
+            if tavily_key:
+                from .web import Relay
+
+                session.relay = Relay(work / "web.sock", web)
+                options["web_socket"] = session.relay.server_address
             session.launch(inputs, speculative, options, action, archive, project, state_dataset)
             if action == "chat":
                 return session
         finally:
             if not session.term:
+                session.stop()
                 shutil.rmtree(work)
     else:
         raise ValueError(action)

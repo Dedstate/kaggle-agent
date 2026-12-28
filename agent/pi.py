@@ -5,20 +5,38 @@ import os
 import subprocess
 import sys
 
+from .inference import Inference
+from .sandbox import shell_path
 from .stores import ROOT, node_bin, write_json
 
 ALIAS = "muse-glimmer"
-CTX = 16384
 MEMORY = ["memory_add", "memory_remove", "memory_replace", "memory_search", "session_search"]
 
 
-def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp=True, web=None):
+def configure(
+    runtime,
+    state,
+    port,
+    mode="coding",
+    shake=False,
+    memory=True,
+    mcp=True,
+    web=None,
+    bash="auto",
+    dependencies=None,
+    inference=None,
+    web_socket=None,
+):
+    profile = Inference(**(inference or {}))
     if mode not in ("coding", "read_only"):
         raise ValueError(mode)
     state = state.resolve()
     config, workspace, sessions = state / "agent", state / "workspace", state / "sessions"
     for p in (workspace, sessions, config, state / "home", state / "audit"):
         p.mkdir(parents=True, exist_ok=True)
+    shell = shell_path(
+        config, workspace, mode, bash, dependencies, node_bin(runtime.resolve()).parent
+    )
     modules = runtime.resolve() / "node_modules"
     path = os.pathsep.join(
         map(
@@ -39,8 +57,8 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
         "PI_OFFLINE": "1",
         "PI_SKIP_VERSION_CHECK": "1",
         "KA_MODE": mode,
-        "KA_SHELL": str(ROOT / "agent/shell.mjs"),
-        "KA_BASH_MODULE": str(modules / "just-bash/dist/bundle/index.js"),
+        "KA_CONTEXT": str(profile.context),
+        "KA_LIMIT": str(profile.max_tokens),
         "KA_PYTHON": sys.executable,
         "KA_VERIFY": str(ROOT / "agent/verify.py"),
         "KA_SKILLS": str(ROOT / "skills"),
@@ -50,19 +68,22 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
         "baseUrl": f"http://127.0.0.1:{port}/v1",
         "api": "openai-completions",
         "apiKey": "local",
-        "models": [{"id": ALIAS, "contextWindow": CTX, "maxTokens": 2048}],
+        "models": [
+            {"id": ALIAS, "contextWindow": profile.context, "maxTokens": profile.max_tokens}
+        ],
     }
     write_json(config / "models.json", {"providers": {"kaggle-local": provider}})
     write_json(
         config / "settings.json",
         {
+            "shellPath": shell,
             "defaultProvider": "kaggle-local",
             "defaultModel": ALIAS,
             "defaultProjectTrust": "never",
             "cacheWarming": "off",
             "enableInstallTelemetry": False,
             "retry": {"enabled": False},
-            "compaction": {"enabled": True, "reserveTokens": 4096, "keepRecentTokens": 4096},
+            "compaction": profile.compaction(),
         },
     )
     write_json(
@@ -91,9 +112,12 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
     if web:
         from .web import endpoint
 
-        servers["web"] = {**repo, "args": ["-I", str(ROOT / "agent/web.py"), endpoint(web)]}
+        target = ["--relay", web_socket] if web_socket else [endpoint(web)]
+        servers["web"] = {**repo, "args": ["-I", str(ROOT / "agent/web.py"), *target]}
     write_json(config / "mcp.json", {"mcpServers": servers})
-    tools = ["read", "ls", "find", "grep"] + (["bash", "edit", "write"] if mode == "coding" else [])
+    tools = ["read", "ls", "find", "grep"] + (["edit", "write"] if mode == "coding" else [])
+    if shell != "/bin/false":
+        tools.append("bash")
     args = [
         str(modules / ".bin/pi"),
         "--provider",

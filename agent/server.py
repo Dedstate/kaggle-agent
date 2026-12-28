@@ -7,7 +7,8 @@ import subprocess
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .pi import ALIAS, CTX
+from .inference import Inference
+from .pi import ALIAS
 
 LOCAL = build_opener(ProxyHandler({}))
 
@@ -31,7 +32,8 @@ def metrics(port):
     return result
 
 
-def command(binary, paths, port, gpu=True):
+def command(binary, paths, port, gpu=True, inference=None):
+    profile = Inference(**(inference or {}))
     args = [
         str(binary),
         "--model",
@@ -43,7 +45,9 @@ def command(binary, paths, port, gpu=True):
         "--port",
         str(port),
         "--ctx-size",
-        str(CTX),
+        str(profile.context),
+        "--predict",
+        str(profile.max_tokens),
         "--parallel",
         "1",
         "--metrics",
@@ -64,13 +68,13 @@ def command(binary, paths, port, gpu=True):
         "--min-p",
         "0",
         "--chat-template-kwargs",
-        '{"reasoning_effort":"low"}',
+        json.dumps({"reasoning_effort": profile.reasoning}),
         "--reasoning-budget",
-        "256",
+        str(profile.reasoning_budget),
         "--cache-type-k",
-        "f16",
+        profile.cache_k,
         "--cache-type-v",
-        "f16",
+        profile.cache_v,
         "--flash-attn",
         "on",
         "--n-gpu-layers",
@@ -110,7 +114,8 @@ def require_t4():
 
 
 class Server:
-    def __init__(self, binary, paths, log, gpu=True):
+    def __init__(self, binary, paths, log, gpu=True, inference=None):
+        self.inference = inference
         self.binary, self.paths, self.log, self.gpu = binary, paths, log, gpu
         self.proc = None
         with socket.socket() as sock:
@@ -123,7 +128,7 @@ class Server:
         env = server_env(self.binary)
         with self.log.open("wb") as f:
             self.proc = subprocess.Popen(
-                command(self.binary, self.paths, self.port, self.gpu),
+                command(self.binary, self.paths, self.port, self.gpu, self.inference),
                 env=env,
                 stdout=f,
                 stderr=subprocess.STDOUT,

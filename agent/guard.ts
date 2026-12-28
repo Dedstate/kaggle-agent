@@ -13,6 +13,9 @@ const limit = 512 * 1024;
 function checkPath(raw: string, write: boolean, search = false) {
   if (!raw || typeof raw !== "string" || raw.startsWith("@") || raw.startsWith("~") || raw.includes("\0"))
     throw Error("Use a workspace-relative path");
+  // Bash sees the same directory at /workspace. Preserve Pi's absolute paths.
+  if (!readRoots.some(dir => raw === dir || raw.startsWith(dir + sep)))
+    raw = raw === "/workspace" ? "." : raw.replace(/^\/workspace\//, "./");
   const file = resolve(root, raw);
   if (search && file === root) return file;
   const base = (write || search ? [root] : readRoots).find(dir => file.startsWith(dir + sep));
@@ -44,11 +47,15 @@ class HiddenEditor extends CustomEditor {
 }
 
 export default function guard(pi: ExtensionAPI) {
-  if (process.env.KA_EVAL === "1") {
-    pi.on("before_provider_request", event => ({
-      ...(event.payload as object), temperature: 0, seed: 42, cache_prompt: false,
-    }));
-  }
+  pi.on("before_provider_request", event => {
+    const payload = {...(event.payload as Record<string, any>)};
+    const limit = Number(process.env.KA_LIMIT);
+    for (const key of ["max_tokens", "max_completion_tokens"])
+      if (payload[key] > limit) payload[key] = limit;
+    if (process.env.KA_EVAL === "1")
+      Object.assign(payload, {temperature: 0, seed: 42, cache_prompt: false});
+    return payload;
+  });
   let hidden = false;
   function editor(ctx: any) {
     if (ctx.hasUI)
@@ -61,14 +68,11 @@ export default function guard(pi: ExtensionAPI) {
   pi.registerCommand("editor", {description:"Toggle native editor", handler:async (_,ctx) => {
     hidden = !hidden; editor(ctx);
   }});
-  pi.on("user_bash", () => ({result:{output:"Shell disabled",exitCode:1,cancelled:false,truncated:false}}));
+  if (!permitted.has("bash")) pi.on("user_bash", () => ({result:{output:"Shell disabled",exitCode:1,cancelled:false,truncated:false}}));
   pi.on("tool_call", async event => {
     const name = event.toolName;
     try {
       if (!permitted.has(name)) throw Error("Tool disabled");
-      // A broken extension must never silently restore Pi's host shell.
-      if (name === "bash" && !pi.getAllTools().find(t => t.name === name)?.sourceInfo.path.endsWith("/oppi.ts"))
-        throw Error("Virtual shell unavailable");
       if (["ls","find","grep"].includes(name)) {
         const input = event.input as any;
         input.path = checkPath(input.path ?? ".", false, true);

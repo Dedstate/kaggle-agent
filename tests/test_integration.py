@@ -1,6 +1,7 @@
 """Real pinned Pi, Hermes, MCP and Guard. Only the OpenAI transport is scripted."""
 
 import json
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -96,11 +97,18 @@ class Integration(unittest.TestCase):
         requests = self.server.requests
         self.assertEqual(len(requests), len(calls) + 1, proc.stderr)
         self.tools = {t["function"]["name"] for t in requests[0]["tools"]}
-        self.assertEqual("bash" in self.tools, options.get("mode") != "read_only")
-        self.assertEqual(requests[0]["max_completion_tokens"], 2048)
+        self.assertEqual("bash" in self.tools, "bash" in env["KA_TOOLS"].split(","))
+        self.assertEqual(
+            requests[0]["max_completion_tokens"],
+            options.get("inference", {}).get("max_tokens", 2048),
+        )
         self.assertIn("Oppi", str(requests[0]["messages"]))
         self.assertIn("skills/notebook", str(requests[0]["messages"]))
         return [r["messages"][-1]["content"] for r in requests[1:]]
+
+    def test_custom_limit(self):
+        self.run_pi([], bash="off", inference={"context": 32768, "max_tokens": 1024})
+        self.assertNotIn("bash", self.tools)
 
     def test_auto_compaction(self):
         self.server.requests = []
@@ -136,22 +144,38 @@ class Integration(unittest.TestCase):
         self.assertIn("Web request failed", str(result))
 
     def test_shell_search(self):
+        _, _, env = configure(ROOT, self.state, self.server.server_port)
+        if "bash" not in env["KA_TOOLS"].split(","):
+            self.skipTest("bubblewrap user namespaces unavailable")
+        deps = self.state.parent / (self.state.name + "-deps")
+        deps.mkdir()
+        self.addCleanup(shutil.rmtree, deps)
+        (deps / "answerlib.py").write_text("value = 42")
         results = self.run_pi(
             [
                 ("write", {"file_path": "answer.py", "content": "print(6 * 7)"}),
                 ("ls", {}),
                 ("find", {"pattern": "*.py"}),
                 ("grep", {"pattern": "print"}),
-                ("bash", {"cmd": "python answer.py && echo ephemeral > scratch"}),
-                ("bash", {"command": "cat ../agent/models.json || echo isolated"}),
+                ("bash", {"command": "python answer.py && echo persist > scratch"}),
+                (
+                    "bash",
+                    {
+                        "command": "cat scratch; python -c 'import answerlib; print(answerlib.value)'; cat ../agent/models.json || echo isolated"
+                    },
+                ),
                 ("grep", {"pattern": "local", "path": "../agent"}),
             ],
             shake=True,
+            bash="required",
+            dependencies=deps,
         )
         for result in results[1:4]:
             self.assertIn("answer.py", str(result))
         self.assertIn("42", str(results[4]))
-        self.assertFalse((self.state / "workspace/scratch").exists())
+        self.assertEqual((self.state / "workspace/scratch").read_text(), "persist\n")
+        self.assertIn("42", str(results[5]))
+        self.assertIn("persist", str(results[5]))
         self.assertIn("isolated", str(results[5]))
         self.assertIn("Guard:", str(results[6]))
 

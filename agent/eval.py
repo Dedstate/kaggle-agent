@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .inference import Inference
 from .pi import ALIAS, configure
 from .server import api, metrics
 from .stores import BUILD, NODE, REVISION, write_json
@@ -104,7 +105,7 @@ def run(server, runtime, output, options, revision):
         body = {
             "model": ALIAS,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 384,
+            "max_tokens": Inference(**options.get("inference", {})).eval_tokens,
             "temperature": 0,
             "seed": 42,
             "cache_prompt": False,
@@ -161,6 +162,7 @@ def compare(base, candidate):
         return None
 
     return {
+        "profiles": [r.get("options", {}).get("inference") for r in (base, candidate)],
         "passed_delta": candidate["passed"] - base["passed"],
         "regressions": [k for k in old if old[k]["passed"] and not new[k]["passed"]],
         "acceptance": [base["acceptance"], candidate["acceptance"]],

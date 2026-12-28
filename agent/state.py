@@ -82,9 +82,11 @@ def snapshot(root, output):
                     raise ValueError(f"Linked state directory: {prefix}")
                 for p in sorted(base.rglob("*")):
                     name = p.relative_to(root).as_posix()
+                    if not allowed(name):
+                        continue
                     if p.is_symlink():
                         raise ValueError(name)
-                    if not p.is_file() or not allowed(name) or "node_modules" in p.parts:
+                    if not p.is_file():
                         continue
                     total += p.stat().st_size
                     if total > LIMIT or len(files) >= COUNT:

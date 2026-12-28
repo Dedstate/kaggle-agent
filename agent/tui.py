@@ -581,6 +581,7 @@ class KaggleCommTerminalV3:
 <script>
 (() => {{
   const uid = "{self.uid}", targetName = "{self.TARGET_NAME}";
+  const contextSize = {int(self.extra_env.get("KA_CONTEXT", 16384))};
   const mode = {json.dumps(self.extra_env.get("KA_MODE"))}, shake = {json.dumps(any("pi-shake" in a for a in self.base_cmd))};
   const anchor = document.getElementById("ka-" + uid);
   const host = document.createElement("div");

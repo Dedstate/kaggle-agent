@@ -543,7 +543,7 @@ $("#context").onclick = () => {
   if (!showPanel($("#context"), "Сеанс Pi")) return;
   for (const text of [
     "Muse Glimmer 1.5 · 30B INT4",
-    "Контекст: " + (usage == null ? "16 384 токена" : usage + "% из 16 384 токенов"),
+    "Контекст: " + (usage == null ? "" : usage + "% из ") + contextSize.toLocaleString("ru-RU") + " токенов",
     "Oppi · Guard · " + (mode === "coding" ? "Правка файлов" : "Только чтение"),
     "Связь: " + (transport || "подключение") + (rtt ? " · " + rtt : ""),
   ]) {
