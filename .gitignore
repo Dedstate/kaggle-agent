@@ -25,3 +25,7 @@ model/
 *.tgz
 *.tar.gz
 *.tar.xz
+
+# Standalone Launcher builds go to GitHub Releases.
+/releases/
+/Kaggle_Launcher.ipynb

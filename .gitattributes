@@ -1,0 +1,8 @@
+* text=auto
+*.ipynb text eol=lf linguist-documentation
+releases/** linguist-generated
+assets/*.gif binary linguist-generated
+**/package-lock.json text eol=lf linguist-generated
+vendor/** linguist-vendored
+vendor/oppi/extension/oppi.ts text eol=lf
+package.json text eol=lf

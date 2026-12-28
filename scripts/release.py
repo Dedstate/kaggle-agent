@@ -17,6 +17,7 @@ def build(dest):
     payload = io.BytesIO()
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as z:
         for pattern in (
+            "LICENSE",
             "agent/*.py",
             "agent/*.ts",
             "vendor/oppi/LICENSE",
@@ -41,6 +42,7 @@ def build(dest):
     nb["cells"][2]["source"][0] = (
         f'BUNDLE, DIGEST, REVISION = "{base64.b64encode(data).decode()}", "{digest}", "{revision}"\n'
     )
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n")
     print(dest, hashlib.sha256(dest.read_bytes()).hexdigest())
 

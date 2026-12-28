@@ -216,7 +216,7 @@ class Checks(Temp):
             self.assertEqual(stores.sha(stores.ROOT / path), digest)
 
     def test_release(self):
-        path = self.root / "Launcher.ipynb"
+        path = self.root / "releases/Kaggle_Launcher.ipynb"
         build(path)
         nb = json.loads(path.read_text())
         for c in nb["cells"][1:]:
@@ -227,6 +227,7 @@ class Checks(Temp):
         self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
         with zipfile.ZipFile(io.BytesIO(payload)) as z:
             self.assertIn("vendor/oppi/extension/oppi.ts", z.namelist())
+            self.assertIn("LICENSE", z.namelist())
             self.assertIn("vendor/oppi/LICENSE", z.namelist())
             self.assertIn("agent/ui/package-lock.json", z.namelist())
             self.assertIn("agent/chat.ts", z.namelist())

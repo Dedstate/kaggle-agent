@@ -279,7 +279,7 @@ function refresh() {
 function context(percent) {
   usage = Number.isFinite(percent) ? Math.round(percent) : null;
   $("#context span").style.setProperty("--used", Math.min(100, usage || 0) + "%");
-  $("#context b").textContent = usage === null ? "16K" : usage + "% из 16K";
+  $("#context b").textContent = (usage === null ? "" : usage + "% из ") + contextSize / 1024 + "K";
 }
 function answer() {
   const el = node("article", "answer"),
@@ -797,6 +797,7 @@ const removal = new MutationObserver(() => {
 removal.observe(document.body, { childList: true, subtree: true });
 window.__KT_V3_CLEANUP__?.();
 window.__KT_V3_CLEANUP__ = cleanup;
+context(null);
 resize();
 try {
   connect();
