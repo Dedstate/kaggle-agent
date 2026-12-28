@@ -1,0 +1,146 @@
+"""Generate disposable Pi settings. The only configured provider is loopback."""
+
+import json
+import os
+import subprocess
+import sys
+
+from .stores import ROOT, node_bin, write_json
+
+ALIAS = "muse-glimmer"
+CTX = 16384
+MEMORY = ["memory_add", "memory_remove", "memory_replace", "memory_search", "session_search"]
+
+
+def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp=True):
+    if mode not in ("coding", "read_only"):
+        raise ValueError(mode)
+    state = state.resolve()
+    config, workspace, sessions = state / "agent", state / "workspace", state / "sessions"
+    for p in (workspace, sessions, config, state / "home", state / "audit"):
+        p.mkdir(parents=True, exist_ok=True)
+    modules = runtime.resolve() / "node_modules"
+    path = f"{node_bin(runtime.resolve())}:{os.environ['PATH']}"
+    env = {
+        "PATH": path,
+        "HOME": str(state / "home"),
+        "LANG": "C.UTF-8",
+        "PI_CODING_AGENT_DIR": str(config),
+        "PI_OFFLINE": "1",
+        "PI_SKIP_VERSION_CHECK": "1",
+        "KA_MODE": mode,
+        "KA_PYTHON": sys.executable,
+        "KA_VERIFY": str(ROOT / "agent/verify.py"),
+        "KA_SKILLS": str(ROOT / "skills"),
+        "KA_AUDIT": str(state / "audit/events.jsonl"),
+    }
+    provider = {
+        "baseUrl": f"http://127.0.0.1:{port}/v1",
+        "api": "openai-completions",
+        "apiKey": "local",
+        "models": [{"id": ALIAS, "contextWindow": CTX, "maxTokens": 2048}],
+    }
+    write_json(config / "models.json", {"providers": {"kaggle-local": provider}})
+    write_json(
+        config / "settings.json",
+        {
+            "defaultProvider": "kaggle-local",
+            "defaultModel": ALIAS,
+            "defaultProjectTrust": "never",
+            "cacheWarming": "off",
+            "enableInstallTelemetry": False,
+            "retry": {"enabled": False},
+            "compaction": {"enabled": False, "reserveTokens": 3072, "keepRecentTokens": 4096},
+        },
+    )
+    write_json(
+        config / "hermes-memory-config.json",
+        {
+            "memoryMode": "policy-only",
+            "reviewEnabled": False,
+            "flushOnCompact": False,
+            "flushOnShutdown": False,
+            "autoConsolidate": False,
+            "memoryOverflowStrategy": "reject",
+            "correctionDetection": False,
+            "skillsEnabled": False,
+            "standingInstructionsEnabled": False,
+            "failureInjectionEnabled": False,
+        },
+    )
+    write_json(config / "pi-shake.json", {"auto": False})
+    repo = {
+        "command": sys.executable,
+        "args": ["-I", str(ROOT / "agent/repo_map.py")],
+        "cwd": str(workspace),
+        "exposure": "direct",
+    }
+    write_json(config / "mcp.json", {"mcpServers": {"repo": repo} if mcp else {}})
+    tools = ["read"] + (["edit", "write"] if mode == "coding" else [])
+    args = [
+        str(modules / ".bin/pi"),
+        "--provider",
+        "kaggle-local",
+        "--model",
+        ALIAS,
+        "--offline",
+        "--no-approve",
+        "--no-extensions",
+        "--no-context-files",
+        "--no-prompt-templates",
+        "--no-skills",
+        "--skill",
+        str(ROOT / "skills"),
+        "--session-dir",
+        str(sessions),
+        "-e",
+        str(ROOT / "agent/guard.ts"),
+    ]
+    if memory:
+        args += ["-e", str(modules / "pi-hermes-memory/src/index.ts")]
+        tools += MEMORY if mode == "coding" else ["memory_search", "session_search"]
+    if shake:
+        args += ["-e", str(modules / "@chandra447/pi-shake/src/index.ts")]
+    if mcp:
+        args += ["-e", "builtin:mcp"]
+        tools += ["mcp__repo__map"]
+    else:
+        args += ["--no-mcp"]
+    env["KA_TOOLS"] = ",".join(tools)
+    args += ["--tools", env["KA_TOOLS"]]
+    return args, workspace, env
+
+
+def preflight(args, cwd, env):
+    version = subprocess.check_output(
+        [args[0], "--version"], env=env, cwd=cwd, text=True, timeout=30
+    )
+    if version.strip() != "1.12.0":
+        raise RuntimeError(version)
+    probe = 'new (require("node:sqlite").DatabaseSync)(":memory:").exec("CREATE VIRTUAL TABLE t USING fts5(body)")'
+    subprocess.run(["node", "--no-warnings", "-e", probe], env=env, cwd=cwd, check=True, timeout=15)
+    # RPC loads the exact extension set and exits at EOF. Never sends a prompt.
+    p = subprocess.run(
+        args + ["--mode", "rpc", "--no-session"],
+        env=env,
+        cwd=cwd,
+        input='{"type":"get_commands"}\n',
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    records = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
+    commands = {
+        c["name"]
+        for r in records
+        if r.get("command") == "get_commands" and r.get("success")
+        for c in r["data"]["commands"]
+    }
+    expected = {"editor"}
+    if "memory_search" in env["KA_TOOLS"]:
+        expected.add("memory-maintenance")
+    if any("pi-shake/src" in a for a in args):
+        expected.add("shake")
+    if not expected <= commands or not any(r.get("statusKey") == "guard" for r in records):
+        raise RuntimeError(f"Pi extensions missing: {expected - commands}. {p.stderr[-1000:]}")

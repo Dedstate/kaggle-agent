@@ -1,0 +1,204 @@
+"""Real pinned Pi, Hermes, MCP and Guard. Only the OpenAI transport is scripted."""
+
+import json
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from agent.eval import agent_case
+from agent.pi import configure, preflight
+from agent.state import restore, snapshot
+from agent.stores import ROOT
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(request)
+        index = len(self.server.requests) - 1
+        if index < len(self.server.script):
+            tool, args = self.server.script[index]
+            delta = {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": f"call_{index}",
+                        "type": "function",
+                        "function": {"name": tool, "arguments": json.dumps(args)},
+                    }
+                ]
+            }
+            finish = "tool_calls"
+        else:
+            delta, finish = {"content": "DONE"}, "stop"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for d, stop in [({"role": "assistant"}, None), (delta, None), ({}, finish)]:
+            obj = {
+                "id": "completion",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "muse-glimmer",
+                "choices": [{"index": 0, "delta": d, "finish_reason": stop}],
+            }
+            self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+@unittest.skipUnless((ROOT / "node_modules/.bin/pi").exists(), "run npm ci for Pi integration")
+class Integration(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def run_pi(self, calls, **options):
+        self.server.requests = []
+        self.server.script = calls
+        args, cwd, env = configure(ROOT, self.state, self.server.server_port, **options)
+        preflight(args, cwd, env)
+        proc = subprocess.run(
+            args + ["-p", "Check workspace."],
+            check=False,
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("DONE", proc.stdout)
+        requests = self.server.requests
+        self.assertEqual(len(requests), len(calls) + 1, proc.stderr)
+        self.tools = {t["function"]["name"] for t in requests[0]["tools"]}
+        self.assertNotIn("bash", self.tools)
+        self.assertIn("skills/verify", str(requests[0]["messages"]))
+        return [r["messages"][-1]["content"] for r in requests[1:]]
+
+    def test_manual_shake(self):
+        workspace = self.state / "workspace"
+        workspace.mkdir()
+        original = "text to recover\n" * 900
+        (workspace / "blob.txt").write_text(original)
+        (workspace / "recent.txt").write_text("new data to keep\n" * 1150)
+        self.run_pi(
+            [("read", {"path": "blob.txt"}), ("read", {"path": "recent.txt"})],
+            shake=True,
+            memory=False,
+        )
+        args, cwd, env = configure(
+            ROOT, self.state, self.server.server_port, shake=True, memory=False
+        )
+        subprocess.run(
+            args + ["--continue", "-p", "/shake"],
+            cwd=cwd,
+            env=env,
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        self.assertEqual(len(self.server.requests), 3)
+        copies = list((self.state / "agent/pi-shake").rglob("*.txt"))
+        self.assertEqual(len(copies), 1)
+        self.assertIn(original.strip(), copies[0].read_text())
+        recovered = self.run_pi(
+            [("read", {"path": str(copies[0]), "limit": 8})], shake=True, memory=False
+        )
+        self.assertIn("text to recover", str(recovered[0]))
+
+    def test_pipeline(self):
+        results = self.run_pi(
+            [
+                ("write", {"path": "../outside.py", "content": "invalid"}),
+                ("write", {"path": "foo.py", "content": "def broken(:\n"}),
+                ("write", {"path": "foo.py", "content": "def answer(): return 42\n"}),
+                ("mcp__repo__map", {}),
+                ("memory_add", {"target": "memory", "content": "Use indigo panels for charts."}),
+                ("memory_search", {"query": "indigo"}),
+            ],
+            shake=True,
+        )
+        self.assertFalse((self.state / "outside.py").exists())
+        self.assertIn("Guard:", str(results[0]))
+        self.assertIn("SyntaxError", str(results[1]))
+        self.assertIn("Python compilation passed", str(results[2]))
+        self.assertIn("answer:1", str(results[3]))
+        self.assertIn("indigo", str(results[5]), str(results[4:]))
+        self.assertTrue(any("indigo" in p.read_text() for p in self.state.rglob("*.md")))
+        self.assertTrue(
+            any(
+                sqlite3.connect(p)
+                .execute("select count(*) from sqlite_master where sql like '%fts5%'")
+                .fetchone()[0]
+                for p in self.state.rglob("*.db")
+            )
+        )
+
+        archive = snapshot(self.state, self.state / "exports")
+        self.state = self.state / "restored"
+        restore(archive, self.state)
+        restored = self.run_pi([("memory_search", {"query": "indigo"})], mode="read_only")
+        self.assertIn("indigo", str(restored))
+        self.assertNotIn("memory_add", self.tools)
+        self.assertNotIn("write", self.tools)
+
+    def test_guard_and_edit(self):
+        workspace = self.state / "workspace"
+        workspace.mkdir()
+        (workspace / "linked").symlink_to(self.state)
+        (workspace / "example.py").write_text("x = 1")
+        results = self.run_pi(
+            [
+                ("read", {"path": "linked/config.json"}),
+                ("write", {"path": ".pi/settings.json", "content": "{}"}),
+                (
+                    "edit",
+                    {"path": "example.py", "edits": [{"oldText": "x = 1", "newText": "x = 2"}]},
+                ),
+                ("read", {"path": "example.py"}),
+            ],
+            memory=False,
+        )
+        self.assertIn("Guard:", str(results[0]))
+        self.assertIn("Guard:", str(results[1]))
+        self.assertIn("Python compilation passed", str(results[2]))
+        self.assertIn("x = 2", str(results[3]))
+        audit = [
+            json.loads(line)
+            for line in (self.state / "audit/events.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(sum(r["status"] == "blocked" for r in audit), 2)
+        self.assertTrue(any(r["status"] == "verified" and r["id"] for r in audit))
+
+    def test_eval_isolated(self):
+        self.server.requests = []
+        self.server.script = [
+            ("read", {"path": "calc.py"}),
+            ("edit", {"path": "calc.py", "edits": [{"oldText": "a - b", "newText": "a + b"}]}),
+        ]
+        result = agent_case(ROOT, self.server.server_port, {"memory": False}, "pi_edit")
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertTrue(
+            all(r["temperature"] == 0 and r["seed"] == 42 for r in self.server.requests)
+        )
+
+    def test_read_only(self):
+        self.run_pi([], mode="read_only", memory=False, mcp=False)
+        self.assertEqual(self.tools, {"read"})

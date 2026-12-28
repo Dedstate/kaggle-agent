@@ -1,0 +1,96 @@
+"""Binary Comm, backpressure and real PTY. No external server or GPU."""
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from agent import tui
+from agent.pi import configure
+from agent.stores import ROOT
+
+
+class Comm:
+    def __init__(self):
+        self.frames = []
+        self.closed = False
+
+    def send(self, data, buffers=None):
+        self.frames.append((data, buffers))
+
+    def on_close(self, handler):
+        self.disconnect = handler
+
+    def on_msg(self, handler):
+        self.receive = handler
+
+    def close(self):
+        self.closed = True
+
+
+def kernel():
+    manager = SimpleNamespace(register_target=lambda *_: None)
+    return SimpleNamespace(kernel=SimpleNamespace(comm_manager=manager))
+
+
+@unittest.skipUnless((ROOT / "node_modules/.bin/pi").exists(), "run npm ci")
+class Terminal(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        cfg = configure(ROOT, Path(temp.name), 12345, shake=True)
+        with patch.object(tui, "get_ipython", kernel):
+            self.term = tui.KaggleCommTerminalV3(*cfg)
+        self.addCleanup(self.term.close)
+        self.comm = Comm()
+
+    def test_binary_and_fallback(self):
+        self.term._comm = self.comm
+        self.term._on_comm_msg({"content": {"data": {"t": "bin_ok", "ok": True}}})
+        for i in range(8):
+            self.term._send_pty_chunk(b"\xff\xfe")
+        self.assertTrue(self.term._need_backpressure())
+        self.assertEqual(self.comm.frames[-1], ({"t": "o", "s": 8}, [b"\xff\xfe"]))
+        self.term._handle_tx_ack(8)
+        self.assertFalse(self.term._need_backpressure())
+        self.term._on_comm_msg({"content": {"data": {"t": "bin_ok", "ok": False}}})
+        self.term._send_pty_chunk(b"ok")
+        self.assertEqual(self.comm.frames[-1], ({"t": "o", "s": 9, "b": "b2s="}, None))
+        self.assertEqual(self.term.get_stats()["inflight_bytes"], 2)
+
+    def test_pi_pty(self):
+        self.term._on_comm_open(self.comm, {"content": {"data": {"uid": self.term.uid}}})
+        self.comm.receive({"content": {"data": {"t": "bin_ok", "ok": True}}})
+        proc = self.term._proc
+        self.assertEqual(self.comm.frames[0][1], [b"PING"])
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            self.term._handle_tx_ack(self.term.get_stats()["tx_seq"])
+            data = b"".join(buffers[0] for _, buffers in self.comm.frames if buffers)
+            if b"Guard & Verify" in data or proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.assertIsNone(proc.poll(), data[-800:])
+        self.assertIn(b"Guard & Verify", data[-10000:])
+        self.assertNotIn(b"Failed to load", data)
+        self.term.close()
+        self.assertIsNotNone(proc.poll())
+        self.assertTrue(self.comm.closed)
+
+    def test_html(self):
+        with patch.object(tui, "display") as display:
+            self.term.show()
+            html = display.call_args.args[0].data
+        self.assertIn("createComm", html)
+        self.assertIn("bin_probe", html)
+        self.assertNotIn("cdn.jsdelivr.net", html)
+        self.assertGreater(len(html), 200000)
+
+
+class Composer(unittest.TestCase):
+    def test_submit(self):
+        body, enter = tui._build_submit_sequence("тест\r\n123", True)
+        self.assertEqual(body[0], "\x1b[200~тест\n123\x1b[201~".encode())
+        self.assertEqual(enter[0], b"\r")

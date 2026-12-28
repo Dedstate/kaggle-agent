@@ -18,7 +18,10 @@ def definitions(source, names):
 
 class NotebookTests(unittest.TestCase):
     def test_cells_compile(self):
-        files=sorted((ROOT/'notebooks').glob('*.ipynb'));self.assertEqual(len(files),6)
+        files=sorted((ROOT/'notebooks').glob('*.ipynb'))
+        required = {'00_prepare_runtime', '01_prepare_model', '02_run_model', '03_run_pi',
+                    '04_chat_ui', '05_model_workbench', '06_tui_workbench', 'Kaggle_Launcher'}
+        self.assertFalse(required - {p.stem for p in files})
         for p in files:
             n=json.loads(p.read_text());self.assertEqual(n['nbformat'],4)
             self.assertEqual(len({c['id'] for c in n['cells']}),len(n['cells']))
