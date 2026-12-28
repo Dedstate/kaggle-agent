@@ -49,7 +49,7 @@ def command(binary, paths, port):
         "--spec-draft-ngl", "all",
         "--spec-draft-type-k", KV_TYPE,
         "--spec-draft-type-v", KV_TYPE,
-    ]
+    ]  # fmt: skip
 
 
 def server_env(binary):

@@ -29,3 +29,5 @@ model/
 # Standalone Launcher builds go to GitHub Releases.
 /releases/
 /Kaggle_Launcher.ipynb
+
+.ruff_cache/

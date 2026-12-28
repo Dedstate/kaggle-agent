@@ -50,7 +50,7 @@ class Terminal(unittest.TestCase):
     def test_binary_and_fallback(self):
         self.term._comm = self.comm
         self.term._on_comm_msg({"content": {"data": {"t": "bin_ok", "ok": True}}})
-        for i in range(8):
+        for _ in range(8):
             self.term._send_pty_chunk(b"\xff\xfe")
         self.assertTrue(self.term._need_backpressure())
         self.assertEqual(self.comm.frames[-1], ({"t": "o", "s": 8}, [b"\xff\xfe"]))

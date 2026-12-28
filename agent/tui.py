@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import collections
+import contextlib
 import fcntl
 import json
 import os
@@ -59,7 +60,9 @@ class KaggleCommTerminalV3:
         modules = pathlib.Path(base_cmd[0]).parents[1]
 
         def asset(name):
-            root = modules.parent / "agent/ui/node_modules" if name.startswith("@xterm/") else modules
+            root = (
+                modules.parent / "agent/ui/node_modules" if name.startswith("@xterm/") else modules
+            )
             text = (root / name).read_text()
             text = re.sub(r"//[#@]\s*sourceMappingURL=.*$", "", text, flags=re.MULTILINE)
             return re.sub(r"</(script|style)", r"<\/\1", text, flags=re.IGNORECASE)
@@ -551,15 +554,11 @@ class KaggleCommTerminalV3:
                 os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
                 self._proc.wait(timeout=3)
             except (OSError, subprocess.TimeoutExpired):
-                try:
+                with contextlib.suppress(OSError):
                     os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-                except OSError:
-                    pass
         if self._master_fd is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(self._master_fd)
-            except OSError:
-                pass
         if self._proc is not None:
             self._proc.wait(timeout=5)
         if self._reader_thread:
