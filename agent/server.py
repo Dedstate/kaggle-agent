@@ -5,19 +5,27 @@ import os
 import socket
 import subprocess
 import time
+from collections.abc import Mapping
+from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 from .inference import ALIAS, CONTEXT, KV_TYPE, MAX_TOKENS, REASONING
 
 LOCAL = build_opener(ProxyHandler({}))
+API_TIMEOUT = 5
+GPU_QUERY_TIMEOUT = 10
+STARTUP_TIMEOUT = 420
+POLL_INTERVAL = 0.5
+SHUTDOWN_TIMEOUT = 12
+LOG_TAIL_CHARS = 2500
 
 
-def api(port, path):
-    with LOCAL.open(f"http://127.0.0.1:{port}/{path}", timeout=5) as response:
+def api(port: int, path: str) -> dict:
+    with LOCAL.open(f"http://127.0.0.1:{port}/{path}", timeout=API_TIMEOUT) as response:
         return json.load(response)
 
 
-def command(binary, paths, port):
+def command(binary: str | Path, paths: Mapping[str, Path | str], port: int) -> list[str]:
     return [
         str(binary),
         "--model", str(paths["model"]),
@@ -52,7 +60,7 @@ def command(binary, paths, port):
     ]  # fmt: skip
 
 
-def server_env(binary):
+def server_env(binary: Path) -> dict[str, str]:
     libs = [binary.parent, *binary.parent.parent.glob("cudart-*")]
     env = {k: os.environ[k] for k in ("PATH", "HOME", "CUDA_VISIBLE_DEVICES") if k in os.environ}
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
@@ -61,23 +69,37 @@ def server_env(binary):
     return env
 
 
-def require_t4():
+def require_t4() -> None:
     names = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True, timeout=10
+        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+        text=True,
+        timeout=GPU_QUERY_TIMEOUT,
     ).splitlines()
     if len(names) != 2 or not all("T4" in name for name in names):
         raise RuntimeError(f"Select 2 × T4 in Kaggle. Found {names}")
 
 
 class Server:
-    def __init__(self, binary, paths, log):
+    def __init__(self, binary: Path, paths: Mapping[str, Path | str], log: Path) -> None:
         self.binary, self.paths, self.log = binary, paths, log
-        self.proc = None
+        self.proc: subprocess.Popen | None = None
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
 
-    def start(self, timeout=420):
+    def _ready(self) -> bool:
+        try:
+            if api(self.port, "health")["status"] != "ok":
+                return False
+            models = api(self.port, "v1/models")["data"]
+        except OSError:
+            # llama-server may refuse connections or return HTTP 503 while loading weights.
+            return False
+        if ALIAS not in [row["id"] for row in models]:
+            raise RuntimeError("Unexpected server model")
+        return True
+
+    def start(self, timeout: float = STARTUP_TIMEOUT) -> None:
         if self.proc is not None:
             raise RuntimeError("Already started")
         env = server_env(self.binary)
@@ -90,30 +112,24 @@ class Server:
                 start_new_session=True,
             )
         try:
-            until = time.monotonic() + timeout
-            while self.proc.poll() is None and time.monotonic() < until:
-                try:
-                    if api(self.port, "health")["status"] == "ok":
-                        data = api(self.port, "v1/models")["data"]
-                        if ALIAS not in [row["id"] for row in data]:
-                            raise RuntimeError("Unexpected server model")
-                        return
-                except OSError:
-                    pass
-                time.sleep(0.5)
-            raise RuntimeError(
-                "llama-server startup failed\n" + self.log.read_text(errors="replace")[-2500:]
-            )
+            deadline = time.monotonic() + timeout
+            while self.proc.poll() is None and time.monotonic() < deadline:
+                if self._ready():
+                    return
+                time.sleep(POLL_INTERVAL)
+            tail = self.log.read_text(errors="replace")[-LOG_TAIL_CHARS:]
+            raise RuntimeError(f"llama-server startup failed\n{tail}")
         except BaseException:
             self.stop()
             raise
 
-    def stop(self):
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-            self.proc = None
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=SHUTDOWN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc = None

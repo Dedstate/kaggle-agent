@@ -15,6 +15,14 @@ from urllib.request import Request, urlopen
 from .gguf import validate
 
 ROOT = Path(__file__).resolve().parents[1]
+MODEL_MANIFEST = "model-v2.json"
+RUNTIME_MANIFEST = "runtime-v3.json"
+COPY_BUFFER = 8 << 20
+RANGE_BYTES = 256 << 20
+DOWNLOAD_TIMEOUT = 180
+MAX_ATTEMPTS = 4
+NPM_TIMEOUT = 600
+
 NODE = "v22.22.2"
 BUILD = "b13735"
 NODE_FILE = f"node-{NODE}-linux-x64.tar.xz"
@@ -44,21 +52,21 @@ WEIGHTS = {
 HF = "https://huggingface.co"
 
 
-def sha(path):
+def sha(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(8 << 20), b""):
+        for chunk in iter(lambda: f.read(COPY_BUFFER), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def write_json(path, obj):
+def write_json(path: Path, obj: object) -> None:
     tmp = path.with_suffix(".part")
     tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False))
     tmp.replace(path)
 
 
-def download(url, dest, digest, size=None):
+def download(url: str, dest: Path, digest: str, size: int | None = None) -> None:
     if dest.is_symlink():
         raise ValueError("Linked download destination")
     if dest.exists():
@@ -71,15 +79,29 @@ def download(url, dest, digest, size=None):
     if size:
         download_ranges(url, part, size)
     else:
-        with urlopen(url, timeout=180) as src, part.open("wb") as out:
-            shutil.copyfileobj(src, out, 8 << 20)
+        with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as src, part.open("wb") as out:
+            shutil.copyfileobj(src, out, COPY_BUFFER)
     if (size and part.stat().st_size != size) or sha(part) != digest:
         part.unlink(missing_ok=True)
         raise ValueError(f"Size or SHA-256 mismatch: {dest.name}")
     part.replace(dest)
 
 
-def download_ranges(url, part, size, chunk=256 << 20):
+def _append_range(url: str, part: Path, start: int, end: int, size: int) -> None:
+    request = Request(url, headers={"Range": f"bytes={start}-{end}"})
+    with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as src:
+        if src.status == 206:
+            if src.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+                raise ValueError("Wrong Content-Range")
+        elif start != 0 or end != size - 1:
+            raise ValueError("Model server did not honor range")
+        with part.open("ab") as out:
+            shutil.copyfileobj(src, out, COPY_BUFFER)
+    if part.stat().st_size != end + 1:
+        raise IncompleteRead(b"")
+
+
+def download_ranges(url: str, part: Path, size: int, chunk: int = RANGE_BYTES) -> None:
     """Resume long model transfers. Never publish before full SHA-256 verification."""
     pos = part.stat().st_size if part.exists() else 0
     if pos > size or shutil.disk_usage(part.parent).free < size - pos:
@@ -87,31 +109,21 @@ def download_ranges(url, part, size, chunk=256 << 20):
     failures = 0
     while pos < size:
         end = min(size, pos + chunk) - 1
-        req = Request(url, headers={"Range": f"bytes={pos}-{end}"})
         try:
-            with urlopen(req, timeout=180) as src:
-                if src.status == 206:
-                    if src.headers.get("Content-Range") != f"bytes {pos}-{end}/{size}":
-                        raise ValueError("Wrong Content-Range")
-                elif pos or end != size - 1:
-                    raise ValueError("Model server did not honor range")
-                with part.open("ab") as out:
-                    shutil.copyfileobj(src, out, 8 << 20)
-            if part.stat().st_size != end + 1:
-                raise IncompleteRead(b"")
+            _append_range(url, part, pos, end, size)
             failures = 0
         except (OSError, IncompleteRead):
             failures += 1
-            if failures >= 4:
+            if failures >= MAX_ATTEMPTS:
                 raise
             time.sleep(2**failures)
         pos = part.stat().st_size if part.exists() else 0
         print(f"{part.name}: {pos / size:.1%}", flush=True)
 
 
-def prepare_model(out):
+def prepare_model(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    (out / "model-v2.json").unlink(missing_ok=True)
+    (out / MODEL_MANIFEST).unlink(missing_ok=True)
     for spec in WEIGHTS.values():
         print(spec, flush=True)
         download(
@@ -121,18 +133,18 @@ def prepare_model(out):
             spec["size"],
         )
     validate({role: out / spec["filename"] for role, spec in WEIGHTS.items()})
-    write_json(out / "model-v2.json", WEIGHTS)
+    write_json(out / MODEL_MANIFEST, WEIGHTS)
 
 
-def locate(root, name):
+def locate(root: Path, name: str) -> Path:
     matches = list(root.rglob(name))
     if len(matches) != 1:
         raise ValueError(f"Expected one {name} under {root}, found {len(matches)}")
     return matches[0]
 
 
-def models(root):
-    manifest = locate(root, "model-v2.json")
+def models(root: Path) -> dict[str, Path]:
+    manifest = locate(root, MODEL_MANIFEST)
     specs = json.loads(manifest.read_text())
     if "draft" not in specs:
         raise ValueError("DFlash-2 requires a compatible draft GGUF in Model Store")
@@ -154,11 +166,11 @@ def models(root):
     return paths
 
 
-def node_bin(root):
+def node_bin(root: Path) -> Path:
     return root / f"node-{NODE}-linux-x64/bin"
 
 
-def node_env(root):
+def node_env(root: Path) -> dict[str, str]:
     return dict(os.environ, PATH=f"{node_bin(root)}:{os.defpath}:/usr/local/bin")
 
 
@@ -166,20 +178,25 @@ def node_env(root):
 PACKAGES = (Path("."), Path("agent/ui"))
 
 
-def locks():
+def locks() -> dict[str, str]:
     return {str(p): sha(ROOT / p / "package-lock.json") for p in PACKAGES}
 
 
-def prepare_runtime(out):
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "runtime-v3.json").unlink(missing_ok=True)
-    for name, digest in ARCHIVES.items():
-        base = (
-            f"https://nodejs.org/dist/{NODE}"
-            if name == NODE_FILE
-            else f"https://github.com/ggml-org/llama.cpp/releases/download/{BUILD}"
-        )
-        download(f"{base}/{name}", out / name, digest)
+def _install_package(work: Path, package: Path, env: dict[str, str]) -> None:
+    folder = work / package
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copy(ROOT / package / name, folder)
+    subprocess.run(
+        ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+        cwd=folder,
+        env=env,
+        check=True,
+        timeout=NPM_TIMEOUT,
+    )
+
+
+def _pack_dependencies(out: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with tarfile.open(out / NODE_FILE) as tf:
@@ -187,21 +204,25 @@ def prepare_runtime(out):
         env = dict(node_env(work), npm_config_cache=str(work / "cache"))
         with tarfile.open(out / "pi.part", "w:gz", compresslevel=2) as tf:
             for package in PACKAGES:
-                folder = work / package
-                folder.mkdir(parents=True, exist_ok=True)
-                for file in ("package.json", "package-lock.json"):
-                    shutil.copy(ROOT / package / file, folder)
-                subprocess.run(
-                    ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                    cwd=folder,
-                    env=env,
-                    check=True,
-                    timeout=600,
-                )
-                tf.add(folder / "node_modules", arcname=str(package / "node_modules"))
+                _install_package(work, package, env)
+                modules = package / "node_modules"
+                tf.add(work / modules, arcname=str(modules))
         (out / "pi.part").replace(out / "pi.tgz")
+
+
+def prepare_runtime(out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    (out / RUNTIME_MANIFEST).unlink(missing_ok=True)
+    for name, digest in ARCHIVES.items():
+        base = (
+            f"https://nodejs.org/dist/{NODE}"
+            if name == NODE_FILE
+            else f"https://github.com/ggml-org/llama.cpp/releases/download/{BUILD}"
+        )
+        download(f"{base}/{name}", out / name, digest)
+    _pack_dependencies(out)
     write_json(
-        out / "runtime-v3.json",
+        out / RUNTIME_MANIFEST,
         {
             "locks": locks(),
             "files": {**ARCHIVES, "pi.tgz": sha(out / "pi.tgz")},
@@ -209,8 +230,8 @@ def prepare_runtime(out):
     )
 
 
-def unpack_runtime(root, dest):
-    manifest = locate(root, "runtime-v3.json")
+def unpack_runtime(root: Path, dest: Path) -> Path:
+    manifest = locate(root, RUNTIME_MANIFEST)
     info = json.loads(manifest.read_text())
     if info["locks"] != locks():
         raise ValueError("Runtime lock changed. Rebuild Runtime Store.")

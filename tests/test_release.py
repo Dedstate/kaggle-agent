@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -91,6 +92,24 @@ class State(Temp):
 
 
 class Model(Temp):
+    def test_gguf_vocabulary_and_selector(self):
+        def string(value):
+            return struct.pack("<Q", len(value)) + value
+
+        vocab = string(b"a") + string(b"bc")
+        file = self.root / "sample.gguf"
+        file.write_bytes(
+            struct.pack("<4sIQQ", b"GGUF", 3, 1, 1)
+            + string(b"tokenizer.ggml.tokens")
+            + struct.pack("<IIQ", 9, 8, 2)
+            + vocab
+            + string(b"selector_hidden.weight")
+            + struct.pack("<IQIQ", 1, 32, 0, 0)
+        )
+        info = gguf.metadata(file)
+        self.assertEqual(info["tokenizer.ggml.tokens"], hashlib.sha256(vocab).digest())
+        self.assertTrue(info["selector"])
+
     def test_contract(self):
         target = {
             "general.architecture": b"muse-glimmer",
@@ -183,6 +202,25 @@ class Model(Temp):
             stores.download_ranges("https://example.com", part, 6)
         self.assertEqual(part.read_bytes(), b"012345")
 
+    def test_server_retries_until_expected_model_is_ready(self):
+        srv = server.Server(Path("bin"), {"model": "main", "draft": "draft"}, self.root / "log")
+        replies = [
+            ConnectionRefusedError(),
+            {"status": "loading"},
+            {"status": "ok"},
+            {"data": [{"id": "muse-glimmer"}]},
+        ]
+        with (
+            patch("agent.server.subprocess.Popen") as process,
+            patch("agent.server.api", side_effect=replies),
+            patch("agent.server.time.sleep") as sleep,
+        ):
+            process.return_value.poll.return_value = None
+            srv.start()
+            self.assertEqual(sleep.call_count, 2)
+            srv.stop()
+            process.return_value.terminate.assert_called_once()
+
     def test_server_failure(self):
         srv = server.Server(
             Path("/bin/false"), {"model": "unused", "draft": "draft"}, self.root / "log"
@@ -205,6 +243,27 @@ class Checks(Temp):
             self.assertRaisesRegex(RuntimeError, "T4"),
         ):
             launch("chat", output=self.root)
+
+    def test_chat_interrupt_closes_processes_and_keeps_state(self):
+        work = self.root / "work"
+        work.mkdir()
+        state = self.root / "kaggle-agent-oppi"
+        with (
+            patch("agent.launcher.require_t4"),
+            patch("agent.launcher.tempfile.mkdtemp", return_value=str(work)),
+            patch("agent.launcher.unpack_runtime"),
+            patch("agent.launcher.models"),
+            patch("agent.launcher.preflight"),
+            patch("agent.launcher.Server") as server_cls,
+            patch("agent.tui.KaggleCommTerminalV3") as terminal_cls,
+        ):
+            terminal_cls.return_value.show.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                launch("chat", inputs=self.root, output=self.root)
+            terminal_cls.return_value.close.assert_called_once()
+            server_cls.return_value.stop.assert_called_once()
+        self.assertTrue((state / "workspace").is_dir())
+        self.assertFalse(work.exists())
 
     def test_upstream_files(self):
         # huggingface/oppi 75244224628a5881d79fd652ff1b0133a7308c80

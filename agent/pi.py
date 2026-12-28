@@ -3,29 +3,20 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 
 from .inference import ALIAS, CONTEXT, MAX_TOKENS, REASONING
 from .stores import ROOT, node_bin, write_json
 
+VERSION_TIMEOUT = 30
+RPC_TIMEOUT = 60
 OPPI = ROOT / "vendor/oppi/extension/oppi.ts"
 PI_VERSION = json.loads((ROOT / "package.json").read_text())["dependencies"][
     "@earendil-works/pi-coding-agent"
 ]
 
 
-def configure(runtime, state, port):
-    state = state.resolve()
-    config, workspace, sessions = state / "agent", state / "workspace", state / "sessions"
-    for path in (workspace, sessions, config, state / "home"):
-        path.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": f"{node_bin(runtime.resolve())}:{os.environ['PATH']}",
-        "HOME": str(state / "home"),
-        "LANG": "C.UTF-8",
-        "PI_CODING_AGENT_DIR": str(config),
-        "PI_OFFLINE": "1",
-        "PI_TELEMETRY": "0",
-    }
+def _write_provider(config: Path, port: int) -> None:
     provider = {
         "baseUrl": f"http://127.0.0.1:{port}/v1",
         "api": "openai-completions",
@@ -41,8 +32,25 @@ def configure(runtime, state, port):
         ],
     }
     write_json(config / "models.json", {"providers": {"kaggle-local": provider}})
+
+
+def configure(runtime: Path, state: Path, port: int) -> tuple[list[str], Path, dict[str, str]]:
+    runtime = runtime.resolve()
+    state = state.resolve()
+    config, workspace, sessions = state / "agent", state / "workspace", state / "sessions"
+    for path in (workspace, sessions, config, state / "home"):
+        path.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": f"{node_bin(runtime)}:{os.environ['PATH']}",
+        "HOME": str(state / "home"),
+        "LANG": "C.UTF-8",
+        "PI_CODING_AGENT_DIR": str(config),
+        "PI_OFFLINE": "1",
+        "PI_TELEMETRY": "0",
+    }
+    _write_provider(config, port)
     args = [
-        str(runtime.resolve() / "node_modules/.bin/pi"),
+        str(runtime / "node_modules/.bin/pi"),
         "--provider",
         "kaggle-local",
         "--model",
@@ -61,9 +69,9 @@ def configure(runtime, state, port):
     return args, workspace, env
 
 
-def preflight(args, cwd, env):
+def preflight(args: list[str], cwd: Path, env: dict[str, str]) -> None:
     version = subprocess.check_output(
-        [args[0], "--version"], env=env, cwd=cwd, text=True, timeout=30
+        [args[0], "--version"], env=env, cwd=cwd, text=True, timeout=VERSION_TIMEOUT
     ).strip()
     if version != PI_VERSION:
         raise RuntimeError(f"Expected Pi {PI_VERSION}, found {version}")
@@ -75,7 +83,7 @@ def preflight(args, cwd, env):
         input='{"type":"get_state"}\n',
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=RPC_TIMEOUT,
         check=False,
     )
     records = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]

@@ -6,14 +6,20 @@ import shutil
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 PREFIXES = ("workspace/", "sessions/")
 LIMIT = 128 << 20
 COUNT = 2048
+MAX_PROJECT_FILE_BYTES = 512 << 10
+MAX_PROJECT_BYTES = 64 << 20
+MAX_PROJECT_FILES = 1024
+MAX_MANIFEST_BYTES = 1 << 20
+ARCHIVE_FORMAT = "ka-state-2"
 
 
-def allowed(name):
+def allowed(name: str) -> bool:
     p = PurePosixPath(name)
     return (
         name.startswith(PREFIXES)
@@ -27,7 +33,7 @@ def allowed(name):
     )
 
 
-def import_project(source, root):
+def import_project(source: Path, root: Path) -> None:
     """Import a private text project, never executable configuration or links."""
     if not source.is_dir() or source.is_symlink() or root.exists():
         raise ValueError("Expected project directory and fresh state")
@@ -38,7 +44,7 @@ def import_project(source, root):
             if path.is_symlink() or not path.is_file() or not allowed(name):
                 continue
             size = path.stat().st_size
-            if size > 512 * 1024:
+            if size > MAX_PROJECT_FILE_BYTES:
                 continue
             try:
                 text = path.read_text()
@@ -48,7 +54,7 @@ def import_project(source, root):
                 continue
             total += size
             count += 1
-            if total > LIMIT // 2 or count > COUNT // 2:
+            if total > MAX_PROJECT_BYTES or count > MAX_PROJECT_FILES:
                 raise ValueError("Project exceeds 64 MiB or 1024 text files")
             dest = Path(tmp) / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -59,7 +65,22 @@ def import_project(source, root):
     print(f"Imported {count} project files")
 
 
-def snapshot(root, output):
+def _snapshot_files(root: Path) -> Iterator[tuple[str, Path]]:
+    for prefix in PREFIXES:
+        base = root / prefix
+        if base.resolve() != base.absolute():
+            raise ValueError(f"Linked state directory: {prefix}")
+        for path in sorted(base.rglob("*")):
+            name = path.relative_to(root).as_posix()
+            if not allowed(name):
+                continue
+            if path.is_symlink():
+                raise ValueError(name)
+            if path.is_file():
+                yield name, path
+
+
+def snapshot(root: Path, output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     dest = output / f"kaggle-agent-state-{uuid.uuid4().hex}.zip"
     files = {}
@@ -68,50 +89,43 @@ def snapshot(root, output):
         path = Path(temp.name)
     try:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            for prefix in PREFIXES:
-                base = root / prefix
-                if base.resolve() != base.absolute():
-                    raise ValueError(f"Linked state directory: {prefix}")
-                for p in sorted(base.rglob("*")):
-                    name = p.relative_to(root).as_posix()
-                    if not allowed(name):
-                        continue
-                    if p.is_symlink():
-                        raise ValueError(name)
-                    if not p.is_file():
-                        continue
-                    total += p.stat().st_size
-                    if total > LIMIT or len(files) >= COUNT:
-                        raise ValueError("State exceeds limits")
-                    data = p.read_bytes()
-                    files[name] = hashlib.sha256(data).hexdigest()
-                    z.writestr(name, data)
-            z.writestr("manifest.json", json.dumps({"format": "ka-state-2", "files": files}))
+            for name, source in _snapshot_files(root):
+                total += source.stat().st_size
+                if total > LIMIT or len(files) >= COUNT:
+                    raise ValueError("State exceeds limits")
+                data = source.read_bytes()
+                files[name] = hashlib.sha256(data).hexdigest()
+                z.writestr(name, data)
+            z.writestr("manifest.json", json.dumps({"format": ARCHIVE_FORMAT, "files": files}))
         path.replace(dest)
         return dest
     finally:
         path.unlink(missing_ok=True)
 
 
-def restore(archive, root):
+def _read_manifest(archive: zipfile.ZipFile) -> dict[str, str]:
+    entries = archive.infolist()
+    if len(entries) > COUNT + 1:
+        raise ValueError("Invalid archive bounds")
+    names = set(archive.namelist())
+    if (
+        len(names) != len(entries)
+        or sum(entry.file_size for entry in entries) > LIMIT + MAX_MANIFEST_BYTES
+        or archive.getinfo("manifest.json").file_size > MAX_MANIFEST_BYTES
+    ):
+        raise ValueError("Invalid archive bounds")
+    manifest = json.loads(archive.read("manifest.json"))
+    files = manifest["files"]
+    if manifest["format"] != ARCHIVE_FORMAT or set(files) != names - {"manifest.json"}:
+        raise ValueError("Invalid manifest")
+    return files
+
+
+def restore(archive: Path, root: Path) -> None:
     if root.exists():
         raise FileExistsError(root)
     with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory(dir=root.parent) as tmp:
-        entries = z.infolist()
-        if (
-            len(entries) > COUNT + 1
-            or len(set(z.namelist())) != len(entries)
-            or sum(i.file_size for i in entries) > LIMIT + (1 << 20)
-            or z.getinfo("manifest.json").file_size > 1 << 20
-        ):
-            raise ValueError("Invalid archive bounds")
-        manifest = json.loads(z.read("manifest.json"))
-        files = manifest["files"]
-        if manifest["format"] != "ka-state-2" or set(files) != set(z.namelist()) - {
-            "manifest.json"
-        }:
-            raise ValueError("Invalid manifest")
-        for name, digest in files.items():
+        for name, digest in _read_manifest(z).items():
             if not allowed(name):
                 raise ValueError(name)
             data = z.read(name)

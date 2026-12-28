@@ -2,6 +2,15 @@
 
 import hashlib
 import struct
+from pathlib import Path
+
+MAX_READ_BYTES = 32 << 20
+MAX_HEADER_BYTES = 256 << 20
+MAX_TENSORS = 200_000
+MAX_FIELDS = 10_000
+MAX_ARRAY_LENGTH = 2_000_000
+GGUF_STRING = 8
+GGUF_ARRAY = 9
 
 SCALARS = {
     0: "B",
@@ -18,64 +27,70 @@ SCALARS = {
 }
 
 
-def metadata(path):
+def metadata(path: Path) -> dict:
     with path.open("rb") as f:
 
-        def read(n):
-            if n > 32 << 20 or f.tell() + n > 256 << 20:
+        def read(n: int) -> bytes:
+            if n > MAX_READ_BYTES or f.tell() + n > MAX_HEADER_BYTES:
                 raise ValueError("GGUF metadata limit")
             raw = f.read(n)
             if len(raw) != n:
                 raise ValueError("Truncated GGUF header")
             return raw
 
-        def num(fmt):
+        def num(fmt: str):
             return struct.unpack("<" + fmt, read(struct.calcsize("<" + fmt)))[0]
 
-        def string():
+        def string() -> bytes:
             return read(num("Q"))
 
-        def scalar(kind):
-            if kind == 8:
+        def scalar(kind: int):
+            if kind == GGUF_STRING:
                 return string()
             if kind not in SCALARS:
                 raise ValueError("Unknown metadata type")
             return num(SCALARS[kind])
 
+        def string_array_digest(count: int) -> bytes:
+            # Compare large vocabularies without keeping the strings in memory.
+            digest = hashlib.sha256()
+            for _ in range(count):
+                value = string()
+                digest.update(struct.pack("<Q", len(value)))
+                digest.update(value)
+            return digest.digest()
+
         if read(4) != b"GGUF" or num("I") != 3:
             raise ValueError("Expected GGUF v3")
         tensors, fields = num("Q"), num("Q")
-        if tensors > 200000 or fields > 10000:
+        if tensors > MAX_TENSORS or fields > MAX_FIELDS:
             raise ValueError("Excessive metadata")
         info = {}
         for _ in range(fields):
             key, kind = string().decode(), num("I")
-            if kind != 9:
+            if kind != GGUF_ARRAY:
                 info[key] = scalar(kind)
                 continue
             elem, count = num("I"), num("Q")
-            if count > 2000000:
+            if count > MAX_ARRAY_LENGTH:
                 raise ValueError("Excessive array")
             if key == "dflash.target_layers":
                 info[key] = [scalar(elem) for _ in range(count)]
-            elif elem == 8:
-                h = hashlib.sha256()
-                for _ in range(count):
-                    value = string()
-                    h.update(struct.pack("<Q", len(value)))
-                    h.update(value)
-                info[key] = h.digest()
+            elif elem == GGUF_STRING:
+                info[key] = string_array_digest(count)
             else:
                 read(count * struct.calcsize("<" + SCALARS[elem]))
         names = set()
         for _ in range(tensors):
             names.add(string().decode())
-            read(8 * num("I") + 12)
+            dimensions = num("I")
+            # Each dimension is uint64, followed by a uint32 type and a uint64 offset.
+            read(8 * dimensions + 12)
         info["selector"] = "selector_hidden.weight" in names
         return info
 
 
-def validate(paths):
+def validate(paths: dict[str, Path]) -> None:
     target = metadata(paths["model"])
     if (
         target.get("general.file_type") != 14
