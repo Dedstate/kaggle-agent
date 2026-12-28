@@ -1,32 +1,63 @@
-# От Launcher до терминала
+# The notebook, the terminal, and the Pi session
 
-[Quick Start](../README.md#quick-start) · [Профиль запуска](BASELINES.md) · [Проверки](ACCEPTANCE.md)
+[Quick start](../README.md#quick-start) · [Architecture diagram](../README.md#architecture) · [Run profile](BASELINES.md) · [Acceptance checks](ACCEPTANCE.md)
 
-## Что хранится между запусками
+Chat and the terminal are two views of the same Pi session. You can ask for a change in chat, inspect it in the terminal, and come back without losing the conversation. Starting a new chat gives you a fresh conversation in the same project directory.
 
-| Режим | Вход | Результат |
-|---|---|---|
-| `runtime` | Закреплённые архивы и два npm lockfile | `runtime-v3.json`, Node, CUDA, llama.cpp и `pi.tgz` с Pi и ресурсами терминала |
-| `model` | Два GGUF одной ревизии Meta | `model-v2.json`, основная и черновая модели |
-| `doctor` | Runtime Output, опционально Model Output | Версия llama-server, проверка Pi через RPC и проверка подключённых файлов |
-| `chat` | Оба Output и, по выбору, проект или ZIP | Одна рабочая директория и локальные сессии Pi |
+## What each Launcher action does
 
-[Launcher](../agent/launcher.py) распаковывает Runtime во временный каталог. Веса читаются из подключённого Model Output. [Загрузчик](../agent/stores.py) проверяет хеши, а [проверка GGUF](../agent/gguf.py) сверяет архитектуру, словарь, размеры и параметры DFlash-2. При отсутствии черновой модели запуск прерывается.
+| `ACTION` | What you supply | What you get |
+| --- | --- | --- |
+| `"runtime"` | Internet access for the pinned downloads and npm packages | Runtime Store with Node.js, CUDA libraries, llama.cpp, Pi, terminal assets, and `runtime-v3.json` |
+| `"model"` | Internet access for two GGUF files from the same Meta revision | Model Store with the target model, the DFlash-2 draft model, and `model-v2.json` |
+| `"doctor"` | Runtime Store and, optionally, Model Store | The server version, a Pi configuration check over RPC, and verification of any attached model files |
+| `"chat"` | Both stores, two T4s, and an optional project or saved session | A workspace, a local inference server, and an interactive Pi session |
 
-## Границы компонентов
+The [Launcher](../agent/launcher.py) unpacks the runtime into a temporary directory and reads the weights directly from the attached Model Store. The [store loader](../agent/stores.py) checks file hashes. The [GGUF validator](../agent/gguf.py) checks the architecture, vocabulary, dimensions, and DFlash-2 settings. Startup stops if the draft model is missing or incompatible.
 
-1. [llama-server](../agent/server.py) слушает свободный порт на `127.0.0.1`. Launcher проверяет `/health` и идентификатор модели через `/v1/models`.
-2. [Конфигурация Pi](../agent/pi.py) направляет запросы на локальный OpenAI-совместимый endpoint. [Oppi](../vendor/oppi/extension/oppi.ts) подключается через `--extension`. Сервер возвращает рассуждения в `reasoning_content`, Pi сохраняет и передаёт их при продолжении сессии.
-3. [Терминал](../agent/tui.py) запускает интерактивный Pi в PTY. Бинарные кадры передаются через Jupyter Comm с подтверждениями и ограничением очереди. Если фронтенд не поддерживает бинарные буферы, используется Base64.
-4. [Мост чата](../agent/chat.ts) передаёт сообщения и отмену в тот же процесс Pi. Текст ответа приходит частями, результат команды появляется после её завершения. [Виджет](../agent/ui/chat.js) читает историю из текущей ветки сессии.
+## Open a project
 
-## Работа с проектом
+Set these options in the first code cell with `ACTION = "chat"`. Replace the example paths with the paths Kaggle shows under **Input**.
 
-- Для пустого проекта оставьте `PROJECT` и `RESTORE` равными `None`. Для импорта укажите `PROJECT = "/kaggle/input/…/src"`. Копируются текстовые файлы до 512 КиБ каждый, суммарно до 64 МиБ и 1024 файлов.
-- Enter отправляет сообщение, Shift+Enter добавляет строку, Esc прерывает ответ. Скрепка добавляет в историю текст UTF-8 до 12 КиБ. Значок терминала открывает Pi, Alt+I возвращает в чат.
-- «Новый чат» сохраняет файлы проекта. Значок часов открывает историю. В ленте видны до 150 последних сообщений. В терминале доступны `/session`, `/tree` и `/compact`.
-- После `FINISH = True` скачайте приватный ZIP. Для продолжения в новой сессии подключите его как Input и укажите `RESTORE` вместо `PROJECT`. Для повторного запуска в уже загруженном рабочем каталоге оставьте оба поля пустыми.
+| Goal | `PROJECT` | `RESTORE` |
+| --- | --- | --- |
+| Start empty or resume the workspace already on disk | `None` | `None` |
+| Copy a text project into a fresh workspace | `"/kaggle/input/my-project/src"` | `None` |
+| Restore files and Pi history in a fresh session | `None` | `"/kaggle/input/my-backup/session.zip"` |
 
-[Архив](../agent/state.py) содержит `workspace/` и `sessions/` с ограничением в 128 МиБ и 2048 файлов. Скрытые пути, окружения и некоторые файлы учётных данных пропускаются. ZIP не зашифрован и может содержать личные данные и рассуждения модели. Фоновые процессы bash могут пережить вызов инструмента. По окончании работы остановите саму сессию Kaggle.
+Imports skip symbolic links, binary files, and files over 512 KiB. A project can contain up to 1,024 imported files totaling 64 MiB. Edits apply to the working copy.
 
-В [архивном плане 1.x](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/docs/NEXT_RELEASE.md) сохранены прежние архитектурные заметки. Актуальная схема приведена в [README](../README.md#архитектура).
+## Move between chat and the terminal
+
+The widget uses Russian labels. The icons and shortcuts below work throughout a session.
+
+| Control | Action |
+| --- | --- |
+| <kbd>Enter</kbd> · <kbd>Shift</kbd> + <kbd>Enter</kbd> | Send a message or insert a line break |
+| <kbd>Esc</kbd> | Stop the current response |
+| Paperclip | Include up to 12 KiB of UTF-8 text in the conversation |
+| Terminal icon · <kbd>Alt</kbd> + <kbd>I</kbd> | Open Pi or return to chat |
+| Plus sign · Clock | Start a conversation or reopen one from history |
+| `/session` · `/tree` · `/compact` | Inspect the session, navigate its branches, or compact the context in Pi |
+
+Chat shows up to 150 recent messages from the active branch. The assistant’s text streams as it arrives. Expand a completed tool call to see its output.
+
+## Save and resume
+
+1. Set `FINISH = True` in the last cell and run that cell alone. The Launcher closes Pi and llama.cpp, then writes a ZIP to `/kaggle/working/exports/`.
+2. Download the ZIP and stop the Kaggle session. Background processes started by Bash can outlive a tool call.
+3. In a fresh notebook session, attach the ZIP and both stores through **Add Input**. Set `RESTORE` to the ZIP path, leave `PROJECT = None`, and start `chat`.
+
+> [!WARNING]
+> Keep the ZIP private. It is unencrypted and can contain source code, prompts, model reasoning, and command output.
+
+The [archive](../agent/state.py) holds up to 2,048 files totaling 128 MiB from `workspace/` and `sessions/`. It excludes hidden paths, common dependency directories, and some credential files. The Launcher verifies the archive manifest and file hashes before restoring the workspace.
+
+## How a request reaches the model
+
+1. [The server](../agent/server.py) listens on a free port on `127.0.0.1`. The Launcher waits for `/health` and checks the model ID through `/v1/models`.
+2. [Pi](../agent/pi.py) loads [Oppi](../vendor/oppi/extension/oppi.ts) with `--extension`. Oppi supplies the system prompt and the `bash`, `read`, `edit`, and `write` tools. Pi calls the local OpenAI-compatible endpoint and handles replay of the server’s `reasoning_content` across turns.
+3. [The terminal](../agent/tui.py) runs Pi in a pseudoterminal. Jupyter Comm carries binary frames with acknowledgments and a bounded queue. Clients without binary buffer support use Base64.
+4. [The chat bridge](../agent/chat.ts) forwards prompts and cancellations to that Pi process. The [widget](../agent/ui/chat.js) renders the conversation from Pi’s active session branch.
+
+The [archived 1.x design notes](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/docs/NEXT_RELEASE.md) describe the earlier notebook layout and toolset.

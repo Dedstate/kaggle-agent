@@ -1,40 +1,47 @@
-# Конфигурация и результаты
+# Run profile and test results
 
-[Запуск](../README.md#quick-start) · [Протокол приёмки](ACCEPTANCE.md) · [Архитектура](ARCHITECTURE.md)
+[Quick start](../README.md#quick-start) · [Session guide](ARCHITECTURE.md) · [Acceptance checks](ACCEPTANCE.md)
 
-## Воспроизводимый профиль
+The target is a 256K context window on two Kaggle T4s. The CPU and browser checks below exercise the software stack. A run with both models on the target GPUs is still pending.
 
-| Параметр | Значение | Источник |
-|---|---|---|
-| Среда | Kaggle, Linux x86-64, 2 × NVIDIA T4 по 16 ГБ, CUDA 12.8 | [Проверка устройств](../agent/server.py) |
-| Основная модель | Muse Glimmer 1.5 30B INT4 Q4_K, 15 686 273 440 байт | [Meta GGUF, ревизия 916bf4e](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa) |
-| Черновая модель | DFlash-2 INT4 Q4_K, 1 883 980 192 байта, блок 16, до 15 черновых токенов | [Манифест и SHA-256](../agent/stores.py) |
-| Сервер | [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735), Flash Attention, 1 слот, слои 1:1, batch 512, ubatch 256 | [Команда запуска](../agent/server.py) |
-| Контекст и ответ | 262 144 токена, K/V F16 для обеих моделей, High, до 32 768 токенов на ответ | [Профиль](../agent/inference.py) |
-| Сэмплирование | temperature 1.0, top_p 0.95, top_k 64, min_p 0 | [Параметры сервера](../agent/server.py) |
-| Агент | Node 22.22.2, Pi 1.2.0, Oppi `75244224628a5881d79fd652ff1b0133a7308c80` | [Исходный lockfile](https://github.com/huggingface/oppi/blob/75244224628a5881d79fd652ff1b0133a7308c80/lock/package-lock.json) |
+## What has been verified
 
-Корневые `package.json` и `package-lock.json` совпадают с файлами из `lock/` Oppi. Для xterm используется [отдельный lockfile](../agent/ui/package-lock.json). При изменении любого lockfile пересоберите Runtime Store. После перехода с 1.x нужен Runtime v3. Model Store v2 с указанной парой GGUF можно подключить повторно.
+| Environment | Result |
+| --- | --- |
+| CPU · Pi 1.2.0 and Oppi with a simulated OpenAI-compatible endpoint | All four tools ran. Pi resumed a session and replayed reasoning from a previous turn. |
+| CPU · Runtime Store v3 without model weights | `doctor` ran the b13735 server binary and read Pi’s configuration over RPC. |
+| Chromium · simulated Jupyter transport and model responses | The widget exchanged binary frames and acknowledgments, displayed file writes, reopened history, and interrupted a response. |
+| Kaggle · 2 × T4 · 256K · F16 KV cache | Generation quality, VRAM use, and throughput have yet to be measured with this profile. |
 
-Для повторного прогона сохраните SHA коммита, SHA-256 ноутбука, оба манифеста Output, версию драйвера, входной проект и запрос. Профиль фиксирует настройки запуска. Сэмплирование допускает разные ответы на один запрос.
+## Pinned configuration
 
-## Что проверено
+| Component | Setting | Reference |
+| --- | --- | --- |
+| Host | Kaggle, Linux x86-64, 2 × NVIDIA T4 with 16 GB each, CUDA 12.8 | [Device check](../agent/server.py) |
+| Target model | Muse Glimmer 1.5 30B INT4 (Q4_K), 15,686,273,440 bytes | [Meta GGUF revision `916bf4e`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa) |
+| Draft model | DFlash-2 INT4 (Q4_K), 1,883,980,192 bytes, block size 16, up to 15 draft tokens | [File names and SHA-256 hashes](../agent/stores.py) |
+| Server | [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735), Flash Attention, one slot, 1:1 layer split | [Server command](../agent/server.py) |
+| Context | 262,144 tokens, F16 keys and values for both models | [Inference settings](../agent/inference.py) |
+| Generation | High reasoning effort, 32,768 tokens per response including reasoning | [Pi configuration](../agent/pi.py) |
+| Batching and sampling | Batch 512, microbatch 256, temperature 1.0, `top_p` 0.95, `top_k` 64, `min_p` 0 | [Server flags](../agent/server.py) |
+| Agent | Node.js 22.22.2, Pi 1.2.0, Oppi [`7524422`](https://github.com/huggingface/oppi/tree/75244224628a5881d79fd652ff1b0133a7308c80) | [Upstream lockfile](https://github.com/huggingface/oppi/blob/75244224628a5881d79fd652ff1b0133a7308c80/lock/package-lock.json) |
 
-| Условия | Наблюдение |
-|---|---|
-| CPU, Pi 1.2.0 и Oppi, локальный имитатор OpenAI API | Проверены четыре инструмента, продолжение сессии и передача предыдущих рассуждений |
-| CPU, Runtime v3 без весов | `doctor` запускает бинарник b13735 и читает профиль Pi через RPC |
-| Chromium, имитация Jupyter и модели | Проверены бинарные кадры, подтверждения, запись файла, история и остановка ответа |
-| Kaggle, 2 × T4, 256K F16 | Результаты реальной генерации, использования памяти и скорости пока не опубликованы |
+## Reproduce a run
 
-## История измерений
+Use the same Launcher revision to prepare both stores and run the session. Record the Git commit, notebook SHA-256, both store manifests, NVIDIA driver version, input project, and exact prompt. Sampling can produce different answers even when the configuration is identical.
 
-Предыдущие прогоны использовали другие модели, версии Pi и размеры контекста. Их показатели относятся только к указанным конфигурациям.
+**When to rebuild the runtime.** The root `package.json` and `package-lock.json` match Oppi’s `lock/` directory byte for byte. The terminal uses a [separate lockfile](../agent/ui/package-lock.json). Rebuild the Runtime Store if either lockfile changes.
 
-| Этап | Что измеряли | Результат |
-|---|---|---|
-| [B1 и B2](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/BASELINES.md) | Heretic Q5_K_M, 16K, Pi 1.12.0, одна сессия Kaggle | B1 прошёл 5 из 7 проверок, два пункта телеметрии остались открыты. B2 прошёл 4 из 4 |
-| [1.0.0 на CPU](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) | Официальная пара GGUF, запрос `317 + 29` | Ответ `346`, принято 28 из 45 предложенных токенов |
-| [1.1.0 на CPU](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) | 16K F16 и 24K Q8_0, reasoning low | В обоих случаях ответ `346`, принято 28 из 45 токенов |
+**Upgrading from 1.x.** Build Runtime Store v3. You can reuse Model Store v2 if it contains the two GGUF files listed above. Run [the CPU preflight check](ACCEPTANCE.md#kaggle-acceptance) before switching to GPUs.
 
-[Архив исходных ноутбуков](https://github.com/Dedstate/kaggle-agent/tree/pre-original-oppi-1.1.1/notebooks) содержит старые сценарии B0–B3 и Workbench.
+## Earlier measurements
+
+Earlier runs used different models, context sizes, or Pi versions. Each result applies only to the configuration in its row.
+
+| Run | Setup | Observation |
+| --- | --- | --- |
+| [B1 and B2](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/BASELINES.md) | Heretic Q5_K_M, 16K, Pi 1.12.0, one Kaggle session | B1 passed 5 of 7 checks with two telemetry items open. B2 passed all 4 checks. |
+| [1.0.0 on CPU](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) | Official GGUF pair, prompt `317 + 29` | The model answered `346` and accepted 28 of 45 draft tokens. |
+| [1.1.0 on CPU](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) | 16K F16 and 24K Q8_0, low reasoning effort | Both runs returned `346` and accepted 28 of 45 draft tokens. |
+
+The [archived notebooks](https://github.com/Dedstate/kaggle-agent/tree/pre-original-oppi-1.1.1/notebooks) preserve the B0–B3 experiments and Workbench.

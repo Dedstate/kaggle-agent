@@ -43,7 +43,7 @@ def build(dest: Path) -> None:
     digest = hashlib.sha256(data).hexdigest()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     config, bootstrap = nb["cells"][1:3]
-    config["source"][0] = 'REF = "embedded"  # main или полный git SHA для обновления\n'
+    config["source"][0] = 'REF = "embedded"  # Keep this setting for offline use.\n'
     bootstrap["metadata"]["jupyter"] = {"source_hidden": True}
     bootstrap["source"][0] = (
         f'BUNDLE, DIGEST, REVISION = "{base64.b64encode(data).decode()}", "{digest}", "{revision}"\n'

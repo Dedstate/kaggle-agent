@@ -1,10 +1,26 @@
-# Сборка и приёмка
+# Build and test the Launcher
 
-[Quick Start](../README.md#quick-start) · [Параметры и результаты](BASELINES.md) · [Архитектура](ARCHITECTURE.md)
+[Quick start](../README.md#quick-start) · [Run profile and results](BASELINES.md) · [Session guide](ARCHITECTURE.md)
 
-## CPU
+Start on CPU to check the notebook, Pi, Oppi, and the browser interface. The [Kaggle checklist](#kaggle-acceptance) covers model loading and inference on two T4s.
 
-В чистой копии репозитория на Linux x86-64 используйте Python 3.12 и Node 22.22.2. Запускайте команды из корня.
+## Standalone Launcher
+
+The [source notebook](../notebooks/Kaggle_Launcher.ipynb) fetches code from GitHub at startup. Leave `REF = "main"` to follow the current branch or set it to a full commit SHA to pin a revision.
+
+For offline sessions, sign in to GitHub, open a successful [CPU checks run on main](https://github.com/Dedstate/kaggle-agent/actions/workflows/ci.yml?query=branch%3Amain), and download **Kaggle_Launcher** under **Artifacts**. Extract the notebook and keep `REF = "embedded"`. You still need Internet access to prepare both stores.
+
+To build the same notebook locally, run this command from the root of a clean checkout at the desired revision.
+
+```sh
+python scripts/release.py releases/Kaggle_Launcher.ipynb
+```
+
+The [build script](../scripts/release.py) bundles files from the working tree and records the bundle’s SHA-256 and the current Git commit. It prints a separate SHA-256 for the finished notebook. Local edits affect the bundle even when the commit stays the same.
+
+## CPU checks
+
+Use Linux x86-64, Python 3.12, and Node.js 22.22.2. Run the following commands from the repository root. You can leave the model weights on Kaggle.
 
 ```sh
 python -m pip install 'ipython>=8,<10'
@@ -12,12 +28,11 @@ npm ci --ignore-scripts --no-audit --no-fund
 npm ci --prefix agent/ui --ignore-scripts --no-audit --no-fund
 test -x node_modules/.bin/pi
 python -m unittest discover -s tests -v
-python scripts/release.py releases/Kaggle_Launcher.ipynb
 ```
 
-Проверьте, что нет пропущенных тестов. Без установленного Pi часть проверок пропускается. Тесты сверяют хеши Oppi и обоих файлов из его `lock/`, запускают Pi с локальным имитатором модели, проверяют PTY, ZIP и встроенные файлы Launcher. Веса и GPU для этого не нужны.
+Check the summary for skipped tests. The integration tests need the Pi executable. The suite verifies the upstream Oppi extension and both files from its `lock/` directory, runs Pi against a local model stub, and checks the pseudoterminal, ZIP round trip, and embedded notebook files.
 
-Для отдельной проверки интерфейса установите Playwright и Chromium.
+### Browser smoke test
 
 ```sh
 python -m pip install playwright
@@ -25,22 +40,32 @@ python -m playwright install chromium
 PYTHONPATH=. python tests/browser_smoke.py
 ```
 
-[Сценарий](../tests/browser_smoke.py) открывает виджет в Chromium. Проверьте `Browser smoke passed`, `binary_buffers=True` и пустую очередь `inflight_bytes=0`. [Демо](../assets/demo.gif) записано в таком же окружении с задачей создать и запустить `scores.py`. Длительность кадров выбрана для чтения.
+The [test](../tests/browser_smoke.py) opens the widget in Chromium. Look for `Browser smoke passed`, `binary_buffers` set to `True`, and `inflight_bytes` at zero. The [demo](../assets/demo.gif) uses the same setup with a scripted request to create and run `scores.py`. Frame timing is adjusted for readability.
 
-## Автономный Launcher
+## Kaggle acceptance
 
-[Исходный ноутбук](../notebooks/Kaggle_Launcher.ipynb) загружает `main` или полный SHA из GitHub. [Скрипт сборки](../scripts/release.py) встраивает файлы из рабочего дерева, их общий SHA-256 и ревизию HEAD. Для воспроизведения используйте чистое дерево на нужном коммите. Сборка печатает SHA-256 готового файла. В режиме `REF = "embedded"` для запуска с готовыми Output не нужен GitHub.
+Use a private notebook with **Kaggle Secrets disabled**. Follow the [quick start](../README.md#quick-start) to prepare the stores.
 
-[CI](../.github/workflows/ci.yml) прогоняет CPU-проверки и сохраняет ноутбук как артефакт на семь дней. При публикации нового GitHub Release из тега с этим workflow отдельное задание прикрепляет проверенный ноутбук к релизу. Для повторной загрузки отсутствующего файла из чистой копии нужного тега можно использовать `gh release upload "$TAG" releases/Kaggle_Launcher.ipynb`. Публиковать каталог `releases/` в ветке не требуется.
+- [ ] **Check the inputs on CPU.** Attach exactly one output containing `runtime-v3.json` and one containing `model-v2.json`. Run `doctor`. Confirm the llama-server version, `Pi 1.2.0 + Oppi READY`, and paths to both verified GGUF files.
+- [ ] **Check the server on two T4s.** Select **2 × T4** and start `chat`. Record the Launcher revision, driver version, and available VRAM on each GPU. Compare `/kaggle/working/llama.log` with the [run profile](BASELINES.md#pinned-configuration). Confirm both models loaded, both GPUs are in use, and the server reports 256K context, F16 KV cache, and DFlash-2.
+- [ ] **Run a tool.** Ask the agent to create and run `scores.py` to print the mean of 84, 91, and 95. Expand the Bash output and check that the result is 90.
+- [ ] **Switch views.** Open the terminal, then press <kbd>Alt</kbd> + <kbd>I</kbd> to return to chat. Confirm that the same conversation is visible.
+- [ ] **Check session controls.** Interrupt a response, start a new chat, and reopen the previous conversation from history. After output stops, inspect `session.term.get_stats()` for frame acknowledgments and an empty send queue.
+- [ ] **Restore the project.** Set `FINISH = True`, run the last cell, download the ZIP, and stop the session. In a fresh session, [restore the ZIP](ARCHITECTURE.md#save-and-resume) and check for both `scores.py` and the conversation.
 
-[Launcher 2.0.0](https://github.com/Dedstate/kaggle-agent/releases/tag/2.0.0) доступен через [копию в теге](https://github.com/Dedstate/kaggle-agent/raw/refs/tags/2.0.0/releases/2.0.0/Kaggle_Launcher.ipynb). Его собрали из `9790095e423635ebbc6ef3007359a064cda473c1` до коммита с артефактом. SHA-256 файла — `ae1bb053b68b27a422f402f5648cbab4d4b718b306a13b289e5a92dc6e83b0be`. В этом выпуске нижняя подпись чата показывает старое значение 16K. В панели сеанса указано фактическое окно 262 144. В текущих исходниках подпись берётся из профиля.
+## Release workflow
 
-## Kaggle
+[GitHub Actions](../.github/workflows/ci.yml) runs the CPU tests, builds the standalone notebook, and keeps the artifact for seven days. Publishing a release from a tag that includes this workflow also attaches the tested notebook to the release. The generated `releases/` directory stays out of Git.
 
-1. В приватном ноутбуке без подключённых Secrets добавьте ровно по одному Output с `runtime-v3.json` и `model-v2.json`. Выполните `doctor` на CPU. Ожидаются версия llama-server, `Pi 1.2.0 + Oppi READY` и пути к двум проверенным GGUF.
-2. Выберите две T4, запустите `chat`. Запишите ревизию Launcher, версию драйвера и доступную VRAM обеих карт. Сверьте `/kaggle/working/llama.log` с [профилем](BASELINES.md). Проверьте загрузку моделей, использование обеих GPU, контекст, тип KV и DFlash-2.
-3. Попросите создать `scores.py`, вычислить среднее для 84, 91 и 95 и запустить скрипт. Раскройте вывод bash и проверьте результат `90`. Откройте терминал, вернитесь через Alt+I и убедитесь, что сохранился тот же диалог.
-4. Проверьте остановку ответа, новый чат и открытие предыдущего диалога из истории. Посмотрите `session.term.get_stats()` после завершения вывода. Проверьте подтверждения кадров и отсутствие зависшей очереди.
-5. Сохраните ZIP через `FINISH = True`, скачайте его и остановите сессию. В новой сессии укажите ZIP в `RESTORE` и проверьте файл и историю.
+If an attachment is missing, check out the release tag in a clean working tree, rebuild the notebook, and run `gh release upload "$TAG" releases/Kaggle_Launcher.ipynb` with `TAG` set to that tag.
 
-[Архив протокола 1.x](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) относится к прежнему набору инструментов и ноутбуков.
+### Archived releases
+
+[Launcher 2.0.0](https://github.com/Dedstate/kaggle-agent/releases/tag/2.0.0) predates the current workflow. Its [standalone notebook](https://github.com/Dedstate/kaggle-agent/raw/refs/tags/2.0.0/releases/2.0.0/Kaggle_Launcher.ipynb) has Russian instructions. The chat footer in that version says 16K, while the session panel shows the configured 262,144 tokens. Current builds read the footer value from the active profile.
+
+| Item | Value |
+| --- | --- |
+| Source commit before the notebook was added | `9790095e423635ebbc6ef3007359a064cda473c1` |
+| Notebook SHA-256 | `ae1bb053b68b27a422f402f5648cbab4d4b718b306a13b289e5a92dc6e83b0be` |
+
+The [1.x acceptance notes](https://github.com/Dedstate/kaggle-agent/blob/pre-original-oppi-1.1.1/ACCEPTANCE.md) cover the previous notebooks and tools.
