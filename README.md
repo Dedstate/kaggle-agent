@@ -1,6 +1,6 @@
 # Kaggle Agent · Launcher 2.0.0
 
-[Скачать автономный Kaggle_Launcher.ipynb](https://github.com/Dedstate/kaggle-agent/releases/download/2.0.0/Kaggle_Launcher.ipynb) · [Копия в репозитории](releases/2.0.0/Kaggle_Launcher.ipynb) · [Архив 1.1.1](https://github.com/Dedstate/kaggle-agent/tree/pre-original-oppi-1.1.1)
+[Скачать автономный Kaggle_Launcher.ipynb](https://github.com/Dedstate/kaggle-agent/raw/refs/tags/2.0.0/releases/2.0.0/Kaggle_Launcher.ipynb) · [Релиз 2.0.0](https://github.com/Dedstate/kaggle-agent/releases/tag/2.0.0) · [Архив 1.1.1](https://github.com/Dedstate/kaggle-agent/tree/pre-original-oppi-1.1.1)
 
 Один приватный ноутбук для работы с проектом на **двух Kaggle T4**. Muse Glimmer 1.5 30B INT4 и DFlash-2 работают через локальный llama.cpp. Контекст — **262 144 токена**, reasoning — **High**, KV-кеш — **F16**. Чат и терминал Binary Comm используют одну сессию Pi.
 
