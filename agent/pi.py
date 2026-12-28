@@ -12,7 +12,7 @@ CTX = 16384
 MEMORY = ["memory_add", "memory_remove", "memory_replace", "memory_search", "session_search"]
 
 
-def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp=True):
+def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp=True, web=None):
     if mode not in ("coding", "read_only"):
         raise ValueError(mode)
     state = state.resolve()
@@ -20,7 +20,10 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
     for p in (workspace, sessions, config, state / "home", state / "audit"):
         p.mkdir(parents=True, exist_ok=True)
     modules = runtime.resolve() / "node_modules"
-    path = f"{node_bin(runtime.resolve())}:{os.environ['PATH']}"
+    path = os.pathsep.join(map(str, [
+        node_bin(runtime.resolve()), modules / "@gjuoun/fd-linux-x64/bin",
+        modules / "@vscode/ripgrep-linux-x64/bin", os.environ["PATH"],
+    ]))
     env = {
         "PATH": path,
         "HOME": str(state / "home"),
@@ -29,6 +32,8 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
         "PI_OFFLINE": "1",
         "PI_SKIP_VERSION_CHECK": "1",
         "KA_MODE": mode,
+        "KA_SHELL": str(ROOT / "agent/shell.mjs"),
+        "KA_BASH_MODULE": str(modules / "just-bash/dist/bundle/index.js"),
         "KA_PYTHON": sys.executable,
         "KA_VERIFY": str(ROOT / "agent/verify.py"),
         "KA_SKILLS": str(ROOT / "skills"),
@@ -50,7 +55,7 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
             "cacheWarming": "off",
             "enableInstallTelemetry": False,
             "retry": {"enabled": False},
-            "compaction": {"enabled": False, "reserveTokens": 3072, "keepRecentTokens": 4096},
+            "compaction": {"enabled": True, "reserveTokens": 4096, "keepRecentTokens": 4096},
         },
     )
     write_json(
@@ -75,8 +80,12 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
         "cwd": str(workspace),
         "exposure": "direct",
     }
-    write_json(config / "mcp.json", {"mcpServers": {"repo": repo} if mcp else {}})
-    tools = ["read"] + (["edit", "write"] if mode == "coding" else [])
+    servers = {"repo": repo} if mcp else {}
+    if web:
+        from .web import endpoint
+        servers["web"] = {**repo, "args": ["-I", str(ROOT / "agent/web.py"), endpoint(web)]}
+    write_json(config / "mcp.json", {"mcpServers": servers})
+    tools = ["read", "ls", "find", "grep"] + (["bash", "edit", "write"] if mode == "coding" else [])
     args = [
         str(modules / ".bin/pi"),
         "--provider",
@@ -95,17 +104,22 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
         str(sessions),
         "-e",
         str(ROOT / "agent/guard.ts"),
+        "-e",
+        str(ROOT / "agent/oppi.ts"),
     ]
     if memory:
         args += ["-e", str(modules / "pi-hermes-memory/src/index.ts")]
         tools += MEMORY if mode == "coding" else ["memory_search", "session_search"]
     if shake:
         args += ["-e", str(modules / "@chandra447/pi-shake/src/index.ts")]
-    if mcp:
+    if servers:
         args += ["-e", "builtin:mcp"]
-        tools += ["mcp__repo__map"]
     else:
         args += ["--no-mcp"]
+    if mcp:
+        tools += ["mcp__repo__map"]
+    if web:
+        tools += ["mcp__web__search", "mcp__web__fetch"]
     env["KA_TOOLS"] = ",".join(tools)
     args += ["--tools", env["KA_TOOLS"]]
     return args, workspace, env
@@ -142,5 +156,5 @@ def preflight(args, cwd, env):
         expected.add("memory-maintenance")
     if any("pi-shake/src" in a for a in args):
         expected.add("shake")
-    if not expected <= commands or not any(r.get("statusKey") == "guard" for r in records):
+    if not expected <= commands or not {"guard", "oppi"} <= {r.get("statusKey") for r in records}:
         raise RuntimeError(f"Pi extensions missing: {expected - commands}. {p.stderr[-1000:]}")

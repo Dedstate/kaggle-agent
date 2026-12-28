@@ -10,11 +10,12 @@ const readRoots = [root, resolve(process.env.KA_SKILLS!), join(config, "pi-shake
 const permitted = new Set((process.env.KA_TOOLS || "").split(","));
 const limit = 512 * 1024;
 
-function checkPath(raw: string, write: boolean) {
+function checkPath(raw: string, write: boolean, search = false) {
   if (!raw || typeof raw !== "string" || raw.startsWith("@") || raw.startsWith("~") || raw.includes("\0"))
     throw Error("Use a workspace-relative path");
   const file = resolve(root, raw);
-  const base = (write ? [root] : readRoots).find(dir => file.startsWith(dir + sep));
+  if (search && file === root) return file;
+  const base = (write || search ? [root] : readRoots).find(dir => file.startsWith(dir + sep));
   if (!base) throw Error("Outside allowed directories");
   let cur = base;
   const parts = relative(base, file).split(sep);
@@ -24,7 +25,7 @@ function checkPath(raw: string, write: boolean) {
     cur = join(cur, part);
     try {
       const st = lstatSync(cur);
-      if (st.isSymbolicLink() || (cur === file && (!st.isFile() || st.nlink > 1 || st.size > limit)))
+      if (st.isSymbolicLink() || (cur === file && !(search && st.isDirectory()) && (!st.isFile() || st.nlink > 1 || st.size > limit)))
         throw Error("Unsafe or oversized file");
     } catch (e: any) {
       if (e.code !== "ENOENT") throw e;
@@ -55,7 +56,7 @@ export default function guard(pi: ExtensionAPI) {
   }
   pi.on("session_start", async (_,ctx) => {
     record("guard", "ready");
-    ctx.ui.setStatus("guard", "Guard & Verify · " + process.env.KA_MODE);
+    ctx.ui.setStatus("guard", "Guard · " + process.env.KA_MODE);
   });
   pi.registerCommand("editor", {description:"Toggle native editor", handler:async (_,ctx) => {
     hidden = !hidden; editor(ctx);
@@ -65,6 +66,10 @@ export default function guard(pi: ExtensionAPI) {
     const name = event.toolName;
     try {
       if (!permitted.has(name)) throw Error("Tool disabled");
+      if (["ls","find","grep"].includes(name)) {
+        const input = event.input as any;
+        input.path = checkPath(input.path ?? ".", false, true);
+      }
       if (name === "read" || name === "write" || name === "edit") {
         const input = event.input as any;
         const write = name !== "read";

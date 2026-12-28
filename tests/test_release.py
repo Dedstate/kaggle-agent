@@ -232,7 +232,7 @@ class Checks(Temp):
             self.assertIn("agent/chat.ts", z.namelist())
             for asset in ("chat.css", "chat.js", "chat.html", "kernel.js"):
                 self.assertIn("agent/ui/" + asset, z.namelist())
-            self.assertIn("skills/verify/SKILL.md", z.namelist())
+            self.assertIn("skills/notebook/SKILL.md", z.namelist())
             self.assertIn("package-lock.json", z.namelist())
             for name in z.namelist():
                 self.assertNotIn("node_modules", name)

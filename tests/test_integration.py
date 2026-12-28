@@ -51,6 +51,8 @@ class Model(BaseHTTPRequestHandler):
                 "model": "muse-glimmer",
                 "choices": [{"index": 0, "delta": d, "finish_reason": stop}],
             }
+            if stop and index == 1 and getattr(self.server, "high_usage", False):
+                obj["usage"] = {"prompt_tokens": 13000, "completion_tokens": 20, "total_tokens": 13020}
             self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
             if "content" in d and hasattr(self.server, "pause"):
                 self.wfile.flush()
@@ -90,9 +92,45 @@ class Integration(unittest.TestCase):
         requests = self.server.requests
         self.assertEqual(len(requests), len(calls) + 1, proc.stderr)
         self.tools = {t["function"]["name"] for t in requests[0]["tools"]}
-        self.assertNotIn("bash", self.tools)
-        self.assertIn("skills/verify", str(requests[0]["messages"]))
+        self.assertEqual("bash" in self.tools, options.get("mode") != "read_only")
+        self.assertIn("Oppi", str(requests[0]["messages"]))
+        self.assertIn("skills/notebook", str(requests[0]["messages"]))
         return [r["messages"][-1]["content"] for r in requests[1:]]
+
+    def test_auto_compaction(self):
+        self.server.requests = []
+        self.server.script = [("read", {"path":"history.txt"})]
+        self.server.high_usage = True
+        args, cwd, env = configure(ROOT, self.state, self.server.server_port, shake=True)
+        (cwd / "history.txt").write_text("long tool history. " * 1300)
+        subprocess.run(args + ["-p", "Read history.txt."], env=env, cwd=cwd,
+                       capture_output=True, stdin=subprocess.DEVNULL, check=True, timeout=60)
+        rows = [json.loads(line) for path in (self.state / "sessions").glob("*.jsonl")
+                for line in path.read_text().splitlines()]
+        self.assertTrue(any(r["type"] == "compaction" for r in rows),
+                        ([r["type"] for r in rows], len(self.server.requests)))
+        self.assertGreater(len(self.server.requests), 2)
+
+    def test_web_tools(self):
+        result = self.run_pi([("mcp__web__fetch", {"url":"file:///invalid"})],
+                             web="https://api.tavily.com")
+        self.assertIn("mcp__web__search", self.tools)
+        self.assertIn("Web request failed", str(result))
+
+    def test_shell_search(self):
+        results = self.run_pi([
+            ("write", {"file_path":"answer.py","content":"print(6 * 7)"}),
+            ("ls",{}), ("find",{"pattern":"*.py"}), ("grep",{"pattern":"print"}),
+            ("bash", {"cmd":"python answer.py && echo ephemeral > scratch"}),
+            ("bash", {"command":"cat ../agent/models.json || echo isolated"}),
+            ("grep", {"pattern":"local","path":"../agent"}),
+        ], shake=True)
+        for result in results[1:4]:
+            self.assertIn("answer.py", str(result))
+        self.assertIn("42", str(results[4]))
+        self.assertFalse((self.state / "workspace/scratch").exists())
+        self.assertIn("isolated", str(results[5]))
+        self.assertIn("Guard:", str(results[6]))
 
     def test_manual_shake(self):
         workspace = self.state / "workspace"
@@ -205,4 +243,4 @@ class Integration(unittest.TestCase):
 
     def test_read_only(self):
         self.run_pi([], mode="read_only", memory=False, mcp=False)
-        self.assertEqual(self.tools, {"read"})
+        self.assertEqual(self.tools, {"read","ls","find","grep"})

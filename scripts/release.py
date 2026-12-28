@@ -19,6 +19,8 @@ def build(dest):
         for pattern in (
             "agent/*.py",
             "agent/*.ts",
+            "agent/*.mjs",
+            "agent/OPPI-LICENSE",
             "agent/ui/*.html",
             "agent/ui/*.css",
             "agent/ui/*.js",

@@ -91,7 +91,7 @@ def request(msg):
     raise ValueError("Unsupported method or tool")
 
 
-if __name__ == "__main__":
+def serve(request):
     for line in sys.stdin:
         msg = json.loads(line)
         if "id" not in msg:
@@ -102,3 +102,7 @@ if __name__ == "__main__":
         except (OSError, ValueError, KeyError, TypeError) as exc:
             reply["error"] = {"code": -32603, "message": str(exc)}
         print(json.dumps(reply), flush=True)
+
+
+if __name__ == "__main__":
+    serve(request)

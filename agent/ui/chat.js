@@ -544,7 +544,7 @@ $("#context").onclick = () => {
   for (const text of [
     "Muse Glimmer 1.5 · 30B INT4",
     "Контекст: " + (usage == null ? "16 384 токена" : usage + "% из 16 384 токенов"),
-    "Guard & Verify · " + (mode === "coding" ? "Правка файлов" : "Только чтение"),
+    "Oppi · Guard · " + (mode === "coding" ? "Правка файлов" : "Только чтение"),
     "Связь: " + (transport || "подключение") + (rtt ? " · " + rtt : ""),
   ]) {
     $("#items").append(node("p", "", text));

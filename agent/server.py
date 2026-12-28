@@ -59,6 +59,8 @@ def command(binary, paths, port, gpu=True):
         '{"reasoning_effort":"low"}',
         "--reasoning-budget",
         "256",
+        "--cache-type-k", "f16",
+        "--cache-type-v", "f16",
         "--flash-attn",
         "on",
         "--n-gpu-layers",
