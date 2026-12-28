@@ -12,11 +12,11 @@ from test_tui import Comm, kernel, tui
 
 s = ThreadingHTTPServer(("127.0.0.1", 0), Model)
 s.requests = []
-s.answer = "Получается **346**. Сохранил результат в `answer.py`.\n\n```python\nprint(346)\n```\n\nПроверка синтаксиса прошла без ошибок."
+s.answer = "Получается **346**. Сохранил результат в `answer.py`.\n\n```python\nprint(346)\n```"
 s.script = [("write", {"path": "answer.py", "content": "print(346)\n"})]
 threading.Thread(target=s.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
-    cfg = configure(ROOT, Path(d), s.server_port, shake=True)
+    cfg = configure(ROOT, Path(d), s.server_port)
     with patch.object(tui, "get_ipython", kernel), patch.object(tui, "display") as display:
         term = tui.KaggleCommTerminalV3(*cfg)
         term.show()
@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         assert ui(".syntax-number").inner_text() == "346"
         assert ui(".snippet pre").inner_text() == "print(346)"
         assert len(s.requests) == 2 and "Сколько" in str(s.requests[0]["messages"])
-        assert "Python compilation passed" in str(s.requests[-1]["messages"])
+        assert "Wrote answer.py" in str(s.requests[-1]["messages"])
         assert (cfg[1] / "answer.py").read_text() == "print(346)\n"
         assert term.get_stats()["binary_buffers"] and term.get_stats()["tx_acks"]
         ui(".snippet button").click()

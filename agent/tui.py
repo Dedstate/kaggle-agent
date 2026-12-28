@@ -22,6 +22,8 @@ import uuid
 from IPython import get_ipython
 from IPython.display import HTML, display
 
+from .inference import CONTEXT
+
 
 def _update_bracketed_paste_state(chunk: bytes, current: bool) -> bool:
     idx_on = chunk.rfind(b"\x1b[?2004h")
@@ -57,7 +59,8 @@ class KaggleCommTerminalV3:
         modules = pathlib.Path(base_cmd[0]).parents[1]
 
         def asset(name):
-            text = (modules / name).read_text()
+            root = modules.parent / "agent/ui/node_modules" if name.startswith("@xterm/") else modules
+            text = (root / name).read_text()
             text = re.sub(r"//[#@]\s*sourceMappingURL=.*$", "", text, flags=re.MULTILINE)
             return re.sub(r"</(script|style)", r"<\/\1", text, flags=re.IGNORECASE)
 
@@ -581,8 +584,7 @@ class KaggleCommTerminalV3:
 <script>
 (() => {{
   const uid = "{self.uid}", targetName = "{self.TARGET_NAME}";
-  const contextSize = {int(self.extra_env.get("KA_CONTEXT", 16384))};
-  const mode = {json.dumps(self.extra_env.get("KA_MODE"))}, shake = {json.dumps(any("pi-shake" in a for a in self.base_cmd))};
+  const contextSize = {CONTEXT};
   const anchor = document.getElementById("ka-" + uid);
   const host = document.createElement("div");
   anchor.append(host);

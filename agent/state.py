@@ -8,15 +8,7 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
-PREFIXES = (
-    "workspace/",
-    "sessions/",
-    "uploads/",
-    "agent/pi-hermes-memory/",
-    "agent/projects-memory/",
-    "agent/pi-shake/",
-    "audit/",
-)
+PREFIXES = ("workspace/", "sessions/")
 LIMIT = 128 << 20
 COUNT = 2048
 

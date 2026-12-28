@@ -9,11 +9,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent import eval as mini_eval
 from agent import gguf, server, state, stores
-from agent.launcher import Session
-from agent.repo_map import repo_map
-from agent.verify import verify
+from agent.launcher import Session, launch
 from scripts.release import build
 
 
@@ -31,7 +28,8 @@ class State(Temp):
             path = src / prefix / "data"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(prefix)
-        for name in ("agent/auth.json", "agent/mcp.json", "workspace/.env", "workspace/a.key"):
+        (src / "agent").mkdir()
+        for name in ("agent/auth.json", "agent/models.json", "workspace/.env", "workspace/a.key"):
             (src / name).write_text("private")
         file = state.snapshot(src, self.root / "exports")
         dest = self.root / "restored"
@@ -64,7 +62,7 @@ class State(Temp):
                     state.restore(path, self.root / "out")
                 self.assertFalse((self.root / "out").exists())
 
-    def test_project_map(self):
+    def test_project_import(self):
         project = self.root / "source"
         project.mkdir()
         (project / "secret.pem").write_text("private")
@@ -74,14 +72,13 @@ class State(Temp):
         dest = self.root / "dest"
         state.import_project(project, dest)
         self.assertEqual([p.name for p in (dest / "workspace").iterdir()], ["test.py"])
-        self.assertEqual(repo_map(dest / "workspace"), "test.py A:1 b:2")
         (dest / "workspace/link").symlink_to(project)
         with self.assertRaises(ValueError):
             state.snapshot(dest, self.root / "exports")
 
     def test_finish_can_retry_failed_export(self):
-        app = Session(self.root / "work", self.root / "out", "rev", self.root / "state")
-        app.runtime.mkdir(parents=True)
+        app = Session(self.root / "work", self.root / "out", self.root / "state")
+        (app.work / "runtime").mkdir(parents=True)
         app.state.mkdir()
         with (
             patch("agent.launcher.snapshot", side_effect=ValueError),
@@ -132,18 +129,29 @@ class Model(Temp):
         with self.assertRaisesRegex(ValueError, "draft"):
             stores.models(self.root)
         cmd = server.command("bin", {"model": "main", "draft": "other"}, 123)
-        for expected in ["draft-dflash2", "--spec-draft-model", "--metrics", "127.0.0.1", "1,1"]:
+        for expected in ["draft-dflash2", "--spec-draft-model", "127.0.0.1", "1,1"]:
             self.assertIn(expected, cmd)
         self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "15")
-        self.assertNotIn("--spec-type", server.command("bin", {"model": "main"}, 123))
+        for key, value in {
+            "--ctx-size": "262144",
+            "--parallel": "1",
+            "--reasoning-effort": "high",
+            "--reasoning-format": "deepseek",
+            "--cache-type-k": "f16",
+            "--cache-type-v": "f16",
+            "--spec-draft-type-k": "f16",
+            "--spec-draft-type-v": "f16",
+        }.items():
+            self.assertEqual(cmd[cmd.index(key) + 1], value)
+        self.assertNotIn("--reasoning-budget", cmd)
 
     def test_bad_store(self):
-        stores.write_json(self.root / "runtime-v2.json", {"lock": "wrong"})
+        stores.write_json(self.root / "runtime-v3.json", {"locks": {}})
         with self.assertRaisesRegex(ValueError, "lock"):
             stores.unpack_runtime(self.root, self.root / "rt")
         stores.write_json(self.root / "model-v2.json", {"model": {"filename": "other.gguf"}})
         with self.assertRaises(ValueError):
-            stores.models(self.root, False)
+            stores.models(self.root)
         file = self.root / "bad.gguf"
         file.write_bytes(b"GGUF")
         with self.assertRaisesRegex(ValueError, "Truncated"):
@@ -176,46 +184,36 @@ class Model(Temp):
         self.assertEqual(part.read_bytes(), b"012345")
 
     def test_server_failure(self):
-        srv = server.Server(Path("/bin/false"), {"model": "unused"}, self.root / "log", gpu=False)
+        srv = server.Server(
+            Path("/bin/false"), {"model": "unused", "draft": "draft"}, self.root / "log"
+        )
         with self.assertRaisesRegex(RuntimeError, "startup failed"):
             srv.start(timeout=1)
         self.assertIsNone(srv.proc)
 
 
 class Checks(Temp):
-    def test_verify_never_executes(self):
-        p = self.root / "test.py"
-        p.write_text("raise SystemExit(1)")
-        self.assertIn("passed", verify(p))
-        p.write_text("return 3")
-        with self.assertRaises(SyntaxError):
-            verify(p)
-        p = self.root / "test.json"
-        p.write_text('{"invalid":}')
+    def test_launcher(self):
+        for action in ("runtime", "model"):
+            with patch(f"agent.launcher.prepare_{action}") as prepare:
+                launch(action, output=self.root)
+                prepare.assert_called_once_with(self.root / action)
         with self.assertRaises(ValueError):
-            verify(p)
+            launch("chat", project="project", archive="archive", output=self.root)
+        with (
+            patch("agent.launcher.require_t4", side_effect=RuntimeError("T4")),
+            self.assertRaisesRegex(RuntimeError, "T4"),
+        ):
+            launch("chat", output=self.root)
 
-    def test_grading(self):
-        self.assertTrue(mini_eval.grade("json", '{"items":[1,2,3]}'))
-        self.assertFalse(mini_eval.grade("json", '{"items":[3,1,2]}'))
-        self.assertFalse(mini_eval.grade("json", "garbage"))
-        self.assertTrue(mini_eval.grade("ru", "Апрель."))
-        self.assertFalse(mini_eval.grade("arithmetic", "3467"))
-
-    def test_compare(self):
-        old = {
-            "passed": 1,
-            "acceptance": None,
-            "cases": [{"case": "read", "passed": True, "seconds": 5, "tokens": 100}],
-        }
-        new = {
-            "passed": 0,
-            "acceptance": 0.5,
-            "cases": [{"case": "read", "passed": False, "seconds": 3, "tokens": 120}],
-        }
-        report = mini_eval.compare(old, new)
-        self.assertEqual(report["regressions"], ["read"])
-        self.assertEqual(report["deltas"]["read"], {"seconds": -2, "tokens": 20})
+    def test_upstream_files(self):
+        # huggingface/oppi 75244224628a5881d79fd652ff1b0133a7308c80
+        for path, digest in {
+            "vendor/oppi/extension/oppi.ts": "c59ff4f645144958219abdc3c3352c6968fff08fb867cd05d9bd84785b80f4f1",
+            "package.json": "15f4f4398bda270af484654a16c87b159a7ae628673f343db6e597388cafcb79",
+            "package-lock.json": "9154f38696b4b4075458a869cf8912b3d7dea0906a3cebdb7a4149711577029a",
+        }.items():
+            self.assertEqual(stores.sha(stores.ROOT / path), digest)
 
     def test_release(self):
         path = self.root / "Launcher.ipynb"
@@ -228,13 +226,12 @@ class Checks(Temp):
         payload = base64.b64decode(bundle)
         self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
         with zipfile.ZipFile(io.BytesIO(payload)) as z:
-            self.assertIn("agent/guard.ts", z.namelist())
-            for asset in ("oppi.ts", "sandbox.py", "OPPI-LICENSE", "dataset.py", "web.py"):
-                self.assertIn("agent/" + asset, z.namelist())
+            self.assertIn("vendor/oppi/extension/oppi.ts", z.namelist())
+            self.assertIn("vendor/oppi/LICENSE", z.namelist())
+            self.assertIn("agent/ui/package-lock.json", z.namelist())
             self.assertIn("agent/chat.ts", z.namelist())
             for asset in ("chat.css", "chat.js", "chat.html", "kernel.js"):
                 self.assertIn("agent/ui/" + asset, z.namelist())
-            self.assertIn("skills/notebook/SKILL.md", z.namelist())
             self.assertIn("package-lock.json", z.namelist())
             for name in z.namelist():
                 self.assertNotIn("node_modules", name)

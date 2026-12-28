@@ -41,7 +41,7 @@ class Terminal(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        cfg = configure(ROOT, Path(temp.name), 12345, shake=True)
+        cfg = configure(ROOT, Path(temp.name), 12345)
         with patch.object(tui, "get_ipython", kernel):
             self.term = tui.KaggleCommTerminalV3(*cfg)
         self.addCleanup(self.term.close)
@@ -89,11 +89,14 @@ class Terminal(unittest.TestCase):
         while time.monotonic() < until:
             self.term._handle_tx_ack(self.term.get_stats()["tx_seq"])
             data = b"".join(buffers[0] for _, buffers in self.comm.frames if buffers)
-            if "Guard · coding Oppi".encode() in data or proc.poll() is not None:
+            if (
+                any(d.get("kind") == "ready" for d, _ in self.comm.frames)
+                or proc.poll() is not None
+            ):
                 break
             time.sleep(0.1)
         self.assertIsNone(proc.poll(), data[-800:])
-        self.assertIn("Guard · coding Oppi".encode(), data[-10000:])
+        self.assertTrue(any(d.get("kind") == "ready" for d, _ in self.comm.frames), data[-1000:])
         self.assertNotIn(b"Failed to load", data)
         self.term.close()
         self.assertIsNotNone(proc.poll())

@@ -5,95 +5,51 @@ import os
 import socket
 import subprocess
 import time
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
 
-from .inference import Inference
-from .pi import ALIAS
+from .inference import ALIAS, CONTEXT, KV_TYPE, MAX_TOKENS, REASONING
 
 LOCAL = build_opener(ProxyHandler({}))
 
 
-def api(port, path, body=None, timeout=5):
-    req = Request(
-        f"http://127.0.0.1:{port}/{path}",
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"},
-    )
-    with LOCAL.open(req, timeout=timeout) as response:
-        return response.read().decode()
+def api(port, path):
+    with LOCAL.open(f"http://127.0.0.1:{port}/{path}", timeout=5) as response:
+        return json.load(response)
 
 
-def metrics(port):
-    result = {}
-    for line in api(port, "metrics").splitlines():
-        if line.startswith("llamacpp:spec_decode_num_") and "{" not in line:
-            key, value = line.split()[:2]
-            result[key.split("num_", 1)[1]] = float(value)
-    return result
-
-
-def command(binary, paths, port, gpu=True, inference=None):
-    profile = Inference(**(inference or {}))
-    args = [
+def command(binary, paths, port):
+    return [
         str(binary),
-        "--model",
-        str(paths["model"]),
-        "--alias",
-        ALIAS,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--ctx-size",
-        str(profile.context),
-        "--predict",
-        str(profile.max_tokens),
-        "--parallel",
-        "1",
-        "--metrics",
-        "--no-webui",
-        "--jinja",
-        "--fit",
-        "off",
-        "--batch-size",
-        "512",
-        "--ubatch-size",
-        "256",
-        "--temp",
-        "1.0",
-        "--top-p",
-        "0.95",
-        "--top-k",
-        "64",
-        "--min-p",
-        "0",
-        "--chat-template-kwargs",
-        json.dumps({"reasoning_effort": profile.reasoning}),
-        "--reasoning-budget",
-        str(profile.reasoning_budget),
-        "--cache-type-k",
-        profile.cache_k,
-        "--cache-type-v",
-        profile.cache_v,
-        "--flash-attn",
-        "on",
-        "--n-gpu-layers",
-        "all" if gpu else "0",
+        "--model", str(paths["model"]),
+        "--alias", ALIAS,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", str(CONTEXT),
+        "--predict", str(MAX_TOKENS),
+        "--parallel", "1",
+        "--no-webui", "--jinja",
+        "--fit", "off",
+        "--batch-size", "512",
+        "--ubatch-size", "256",
+        "--temp", "1.0",
+        "--top-p", "0.95",
+        "--top-k", "64",
+        "--min-p", "0",
+        "--reasoning-effort", REASONING,
+        "--reasoning-format", "deepseek",  # OpenAI reasoning_content for Pi
+        "--cache-type-k", KV_TYPE,
+        "--cache-type-v", KV_TYPE,
+        "--flash-attn", "on",
+        "--n-gpu-layers", "all",
+        "--split-mode", "layer",
+        "--tensor-split", "1,1",
+        "--spec-draft-model", str(paths["draft"]),
+        "--spec-type", "draft-dflash2",
+        "--spec-draft-n-max", "15",
+        "--spec-draft-ngl", "all",
+        "--spec-draft-type-k", KV_TYPE,
+        "--spec-draft-type-v", KV_TYPE,
     ]
-    if gpu:
-        args += ["--split-mode", "layer", "--tensor-split", "1,1"]
-    if "draft" in paths:
-        args += [
-            "--spec-draft-model",
-            str(paths["draft"]),
-            "--spec-type",
-            "draft-dflash2",
-            "--spec-draft-n-max",
-            "15",
-            "--spec-draft-ngl",
-            "all" if gpu else "0",
-        ]
-    return args
 
 
 def server_env(binary):
@@ -114,9 +70,8 @@ def require_t4():
 
 
 class Server:
-    def __init__(self, binary, paths, log, gpu=True, inference=None):
-        self.inference = inference
-        self.binary, self.paths, self.log, self.gpu = binary, paths, log, gpu
+    def __init__(self, binary, paths, log):
+        self.binary, self.paths, self.log = binary, paths, log
         self.proc = None
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -128,7 +83,7 @@ class Server:
         env = server_env(self.binary)
         with self.log.open("wb") as f:
             self.proc = subprocess.Popen(
-                command(self.binary, self.paths, self.port, self.gpu, self.inference),
+                command(self.binary, self.paths, self.port),
                 env=env,
                 stdout=f,
                 stderr=subprocess.STDOUT,
@@ -138,11 +93,10 @@ class Server:
             until = time.monotonic() + timeout
             while self.proc.poll() is None and time.monotonic() < until:
                 try:
-                    if json.loads(api(self.port, "health"))["status"] == "ok":
-                        data = json.loads(api(self.port, "v1/models"))["data"]
+                    if api(self.port, "health")["status"] == "ok":
+                        data = api(self.port, "v1/models")["data"]
                         if ALIAS not in [row["id"] for row in data]:
                             raise RuntimeError("Unexpected server model")
-                        metrics(self.port)
                         return
                 except OSError:
                     pass

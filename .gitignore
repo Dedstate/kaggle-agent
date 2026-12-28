@@ -11,10 +11,8 @@
 auth.json
 kaggle.json
 manifest.json
-baseline_b*/
 state/
 sessions/
-uploads/
 exports/
 .ipynb_checkpoints/
 __pycache__/
@@ -22,7 +20,8 @@ __pycache__/
 node_modules/
 
 # Persisted runtime cache (Kaggle Output only)
-kaggle-agent-runtime/
-runtime-cache-v1.json
+runtime/
+model/
+*.tgz
 *.tar.gz
 *.tar.xz

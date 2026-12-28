@@ -109,10 +109,10 @@ def download_ranges(url, part, size, chunk=256 << 20):
         print(f"{part.name}: {pos / size:.1%}", flush=True)
 
 
-def prepare_model(out, speculative=True):
+def prepare_model(out):
     out.mkdir(parents=True, exist_ok=True)
-    specs = WEIGHTS if speculative else {"model": WEIGHTS["model"]}
-    for spec in specs.values():
+    (out / "model-v2.json").unlink(missing_ok=True)
+    for spec in WEIGHTS.values():
         print(spec, flush=True)
         download(
             "{}/{repository}/resolve/{revision}/{filename}".format(HF, **spec),
@@ -120,8 +120,8 @@ def prepare_model(out, speculative=True):
             spec["sha256"],
             spec["size"],
         )
-    validate({role: out / spec["filename"] for role, spec in specs.items()})
-    write_json(out / "model-v2.json", specs)
+    validate({role: out / spec["filename"] for role, spec in WEIGHTS.items()})
+    write_json(out / "model-v2.json", WEIGHTS)
 
 
 def locate(root, name):
@@ -131,19 +131,16 @@ def locate(root, name):
     return matches[0]
 
 
-def models(root, speculative=True):
+def models(root):
     manifest = locate(root, "model-v2.json")
     specs = json.loads(manifest.read_text())
-    if speculative and "draft" not in specs:
+    if "draft" not in specs:
         raise ValueError("DFlash-2 requires a compatible draft GGUF in Model Store")
     paths = {}
-    for role in ["model", "draft"] if speculative else ["model"]:
-        spec = specs[role]
-        if spec != WEIGHTS[role]:
+    for role, spec in WEIGHTS.items():
+        if spec != specs.get(role):
             raise ValueError(f"Unexpected {role} revision or digest")
         name = spec["filename"]
-        if Path(name).name != name or not name.endswith(".gguf"):
-            raise ValueError(name)
         file = manifest.parent / name
         with file.open("rb") as f:
             if (
@@ -153,8 +150,6 @@ def models(root, speculative=True):
             ):
                 raise ValueError(f"Corrupt {name}")
         paths[role] = file
-    if paths.get("draft") == paths["model"]:
-        raise ValueError("Draft must differ from target")
     validate(paths)
     return paths
 
@@ -167,8 +162,17 @@ def node_env(root):
     return dict(os.environ, PATH=f"{node_bin(root)}:{os.defpath}:/usr/local/bin")
 
 
+# Keep terminal dependencies out of Oppi's exact Pi dependency tree.
+PACKAGES = (Path("."), Path("agent/ui"))
+
+
+def locks():
+    return {str(p): sha(ROOT / p / "package-lock.json") for p in PACKAGES}
+
+
 def prepare_runtime(out):
     out.mkdir(parents=True, exist_ok=True)
+    (out / "runtime-v3.json").unlink(missing_ok=True)
     for name, digest in ARCHIVES.items():
         base = (
             f"https://nodejs.org/dist/{NODE}"
@@ -180,32 +184,35 @@ def prepare_runtime(out):
         work = Path(tmp)
         with tarfile.open(out / NODE_FILE) as tf:
             tf.extractall(work, filter="data")
-        for file in ("package.json", "package-lock.json"):
-            shutil.copy(ROOT / file, work)
         env = dict(node_env(work), npm_config_cache=str(work / "cache"))
-        subprocess.run(
-            ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-            cwd=work,
-            env=env,
-            check=True,
-            timeout=600,
-        )
         with tarfile.open(out / "pi.part", "w:gz", compresslevel=2) as tf:
-            tf.add(work / "node_modules", arcname="node_modules")
+            for package in PACKAGES:
+                folder = work / package
+                folder.mkdir(parents=True, exist_ok=True)
+                for file in ("package.json", "package-lock.json"):
+                    shutil.copy(ROOT / package / file, folder)
+                subprocess.run(
+                    ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+                    cwd=folder,
+                    env=env,
+                    check=True,
+                    timeout=600,
+                )
+                tf.add(folder / "node_modules", arcname=str(package / "node_modules"))
         (out / "pi.part").replace(out / "pi.tgz")
     write_json(
-        out / "runtime-v2.json",
+        out / "runtime-v3.json",
         {
-            "lock": sha(ROOT / "package-lock.json"),
+            "locks": locks(),
             "files": {**ARCHIVES, "pi.tgz": sha(out / "pi.tgz")},
         },
     )
 
 
 def unpack_runtime(root, dest):
-    manifest = locate(root, "runtime-v2.json")
+    manifest = locate(root, "runtime-v3.json")
     info = json.loads(manifest.read_text())
-    if info["lock"] != sha(ROOT / "package-lock.json"):
+    if info["locks"] != locks():
         raise ValueError("Runtime lock changed. Rebuild Runtime Store.")
     dest.mkdir(parents=True, exist_ok=False)
     for name, digest in {**ARCHIVES, "pi.tgz": info["files"]["pi.tgz"]}.items():

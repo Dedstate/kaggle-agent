@@ -19,11 +19,12 @@ def build(dest):
         for pattern in (
             "agent/*.py",
             "agent/*.ts",
-            "agent/OPPI-LICENSE",
+            "vendor/oppi/LICENSE",
+            "vendor/oppi/extension/oppi.ts",
             "agent/ui/*.html",
             "agent/ui/*.css",
             "agent/ui/*.js",
-            "skills/*/SKILL.md",
+            "agent/ui/package*.json",
             "package*.json",
         ):
             for p in sorted(ROOT.glob(pattern)):

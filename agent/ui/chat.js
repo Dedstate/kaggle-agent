@@ -317,10 +317,7 @@ function row(item) {
       read: "Чтение файла",
       write: "Запись файла",
       edit: "Правка файла",
-      mcp__repo__map: "Карта проекта",
-      memory_search: "Поиск в памяти",
-      memory_add: "Запись в память",
-      session_search: "Поиск в истории",
+      bash: "Команда bash",
     };
     const detail = node("details", item.failed ? "fail" : "");
     detail.append(
@@ -544,7 +541,7 @@ $("#context").onclick = () => {
   for (const text of [
     "Muse Glimmer 1.5 · 30B INT4",
     "Контекст: " + (usage == null ? "" : usage + "% из ") + contextSize.toLocaleString("ru-RU") + " токенов",
-    "Oppi · Guard · " + (mode === "coding" ? "Правка файлов" : "Только чтение"),
+    "Oppi · bash, read, edit, write",
     "Связь: " + (transport || "подключение") + (rtt ? " · " + rtt : ""),
   ]) {
     $("#items").append(node("p", "", text));
@@ -557,7 +554,6 @@ $("#commands").onclick = () => {
     ["/tree", "Дерево диалога"],
     ["/hotkeys", "Сочетания клавиш"],
   ];
-  if (shake) commands.unshift(["/shake", "Свернуть контекст"]);
   for (const [cmd, label] of commands) {
     const b = node("button", "", cmd);
     b.append(node("small", "", label));

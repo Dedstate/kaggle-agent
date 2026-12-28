@@ -82,8 +82,6 @@ def validate(paths):
         or target.get("general.architecture") != b"muse-glimmer"
     ):
         raise ValueError("Expected GGUF Muse Glimmer INT4 Q4_K (file_type 14)")
-    if "draft" not in paths:
-        return
     draft = metadata(paths["draft"])
     arch = target["general.architecture"].decode()
     layers = draft.get("dflash.target_layers", [])
