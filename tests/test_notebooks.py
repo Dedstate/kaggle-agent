@@ -18,7 +18,7 @@ def definitions(source, names):
 
 class NotebookTests(unittest.TestCase):
     def test_cells_compile(self):
-        files=sorted((ROOT/'notebooks').glob('*.ipynb'));self.assertEqual(len(files),4)
+        files=sorted((ROOT/'notebooks').glob('*.ipynb'));self.assertEqual(len(files),5)
         for p in files:
             n=json.loads(p.read_text());self.assertEqual(n['nbformat'],4)
             self.assertEqual(len({c['id'] for c in n['cells']}),len(n['cells']))
@@ -81,6 +81,40 @@ class NotebookTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.g['b3_save_attachment']({'name':'bad.exe','content':b'x'})
         with self.assertRaises(ValueError):self.g['b3_save_attachment']({'name':'big.txt','content':b'x'*(128*1024+1)})
         with self.assertRaises(UnicodeDecodeError):self.g['b3_save_attachment']({'name':'bad.txt','content':b'\xff'})
+
+    def test_runtime_cache_integrity(self):
+        source=next(s for s in code_cells('04_chat_ui.ipynb') if 'def find_runtime_cache' in s)
+        prep=code_cells('00_prepare_runtime.ipynb')[0]
+        names={'CACHE_FORMAT','CACHE_MANIFEST','CACHE_RELEASE','CACHE_CUDA','CACHE_PI','CACHE_NODE',
+               'CACHE_NODE_ARCHIVE','CACHE_NODE_SHA','CACHE_PI_ARCHIVE','CACHE_LLAMA_ASSETS','CACHE_PINNED'}
+        def constants(src):
+            tree=ast.parse(src);out={}
+            selected=[x for x in tree.body if isinstance(x,ast.Assign) and isinstance(x.targets[0],ast.Name) and x.targets[0].id in names]
+            exec(compile(ast.Module(body=selected,type_ignores=[]),'cache_constants','exec'),out)
+            return {k:out[k] for k in names}
+        self.assertEqual(constants(source),constants(prep))
+        env=dict(globals(),**constants(source))
+        exec(definitions(source,{'runtime_sha','find_runtime_cache','cache_asset'}),env)
+        mount=self.root/'input';mount.mkdir();cache=mount/'cache';cache.mkdir()
+        pins={name:hashlib.sha256(name.encode()).hexdigest() for name in env['CACHE_PINNED']}
+        env['CACHE_PINNED']=pins
+        manifest={'format':env['CACHE_FORMAT'],'platform':'linux-x64','llama_release':env['CACHE_RELEASE'],
+                  'cuda':env['CACHE_CUDA'],'node':env['CACHE_NODE'],'pi':env['CACHE_PI'],'files':{}}
+        for name in (*pins,env['CACHE_PI_ARCHIVE']):
+            data=name.encode();(cache/name).write_bytes(data)
+            manifest['files'][name]={'size':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+        path=cache/env['CACHE_MANIFEST'];path.write_text(json.dumps(manifest))
+        resolved,entries=env['find_runtime_cache'](mount)
+        env.update(B3_CACHE_ROOT=resolved,B3_CACHE_ENTRIES=entries,B3_CACHE_VERIFIED=set())
+        self.assertEqual(resolved,cache)
+        for name in manifest['files']:self.assertEqual(env['cache_asset'](name),cache/name)
+        name=env['CACHE_PI_ARCHIVE'];(cache/name).write_bytes(b'tampered');env['B3_CACHE_VERIFIED'].clear()
+        with self.assertRaises(ValueError):env['cache_asset'](name)
+        manifest['pi']='unexpected';path.write_text(json.dumps(manifest))
+        with self.assertRaises(ValueError):env['find_runtime_cache'](mount)
+        path.unlink()
+        with self.assertRaises(RuntimeError):env['find_runtime_cache'](mount)
+        self.assertEqual(env['find_runtime_cache'](mount,required=False),(None,None))
 
     def test_stop_polling(self):
         # Fake base transport: exercise B3 cancellation while waiting for a record.
