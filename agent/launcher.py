@@ -1,11 +1,13 @@
 """Kaggle entry points. No server starts on import."""
 
+import json
 import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
 
+from . import dataset
 from . import eval as mini_eval
 from .pi import configure, preflight
 from .server import Server, require_t4, server_env
@@ -19,6 +21,8 @@ class Session:
         self.runtime = work / "runtime"
         self.state = state or work / "state"
         self.server = self.term = None
+        self.dataset = None
+        self.version = None
 
     def stop(self):
         try:
@@ -32,13 +36,54 @@ class Session:
 
     def finish(self):
         self.stop()
-        archive = snapshot(self.state, self.output / "exports")
+        if self.dataset:
+            folder = self.work / "pending"
+            if not (folder / dataset.FILE).exists():
+                snapshot(self.state, folder).rename(folder / dataset.FILE)
+            version = dataset.sync(self.dataset, folder, self.version)
+            archive = f"{self.dataset}/versions/{version} (verified)"
+            shutil.rmtree(folder)
+        else:
+            archive = snapshot(self.state, self.output / "exports")
         # Leave the raw private data only in the temporary filesystem.
         self.state.rename(self.work / f"saved-{uuid.uuid4().hex}")
         shutil.rmtree(self.runtime)
         return archive
 
-    def launch(self, inputs, speculative, options, action, archive, project):
+    def load_state(self, ref, archive, project):
+        marker = self.state / "dataset.json"
+        if self.state.exists():
+            if archive or project:
+                raise FileExistsError(self.state)
+            saved, version = json.loads(marker.read_text()) if marker.exists() else (None, None)
+            if ref != saved:
+                raise ValueError("Local session belongs to another State Store")
+            self.dataset, self.version = saved, version
+            print(f"Resuming existing local state: {self.state}")
+            return
+        if ref:
+            if archive:
+                raise ValueError("Choose STATE_DATASET or RESTORE")
+            with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+                version = dataset.sync(ref, Path(tmp))
+                if version:
+                    if project:
+                        raise ValueError("PROJECT requires an empty State Store")
+                    restore(Path(tmp) / dataset.FILE, self.state)
+                elif project:
+                    import_project(Path(project), self.state)
+                else:
+                    self.state.mkdir()
+            marker.write_text(json.dumps([ref, version]))
+            self.dataset, self.version = ref, version
+        elif archive:
+            if project:
+                raise ValueError("Choose either RESTORE or PROJECT")
+            restore(Path(archive), self.state)
+        elif project:
+            import_project(Path(project), self.state)
+
+    def launch(self, inputs, speculative, options, action, archive, project, ref):
         if action != "doctor":
             require_t4()
         binary = unpack_runtime(inputs, self.runtime)
@@ -50,16 +95,8 @@ class Session:
             print("Pi, Guard, extensions, SQLite FTS5 ready")
             return
         paths = models(inputs, speculative)
-        if archive and project:
-            raise ValueError("Choose either RESTORE or PROJECT")
-        if archive:
-            restore(Path(archive), self.state)
-        elif project:
-            if self.state.exists():
-                raise FileExistsError(self.state)
-            import_project(Path(project), self.state)
-        elif self.state.exists():
-            print(f"Resuming existing local state: {self.state}")
+        if action == "chat":
+            self.load_state(ref, archive, project)
         self.server = Server(binary, paths, self.output / "llama.log")
         config = configure(self.runtime, self.state, self.server.port, **options)
         preflight(*config)
@@ -95,6 +132,8 @@ def launch(
     shake=False,
     memory=True,
     mcp=True,
+    state_dataset=None,
+    web=None,
     inputs=Path("/kaggle/input"),
     output=Path("/kaggle/working"),
 ):
@@ -106,15 +145,15 @@ def launch(
         prepare_runtime(output / "runtime")
         print("RUNTIME READY")
     elif action in ("chat", "eval", "doctor"):
-        if action != "chat" and (archive or project):
-            raise ValueError("RESTORE and PROJECT are for chat only")
+        if action != "chat" and (archive or project or state_dataset or web):
+            raise ValueError("STATE_DATASET, WEB, RESTORE and PROJECT are for chat only")
         # Pi session and Shake references can contain absolute paths.
         state = Path(tempfile.gettempdir()) / "kaggle-agent-state-v2" if action == "chat" else None
         work = Path(tempfile.mkdtemp(prefix="ka-"))
         session = Session(work, output, revision, state)
-        options = {"mode": mode, "shake": shake, "memory": memory, "mcp": mcp}
+        options = {"mode": mode, "shake": shake, "memory": memory, "mcp": mcp, "web": web}
         try:
-            session.launch(inputs, speculative, options, action, archive, project)
+            session.launch(inputs, speculative, options, action, archive, project, state_dataset)
             if action == "chat":
                 return session
         finally:

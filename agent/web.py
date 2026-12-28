@@ -2,6 +2,7 @@
 
 import json
 import sys
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -15,8 +16,14 @@ TOOLS = {
 
 def endpoint(url):
     parts = urlsplit(url)
-    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-            or parts.query or parts.fragment or any(c.isspace() for c in url)):
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.query
+        or parts.fragment
+        or any(c.isspace() for c in url)
+    ):
         raise ValueError("Expected HTTPS provider base URL")
     return url.rstrip("/")
 
@@ -31,9 +38,14 @@ def lookup(base, name, value):
         endpoint(value.split("?", 1)[0].split("#", 1)[0])
         route = "extract"
         body = {"urls": [value], "extract_depth": "basic"}
-    req = Request(f"{endpoint(base)}/{route}", json.dumps(body).encode(), {
-        "Content-Type": "application/json", "X-Tavily-Access-Mode": "keyless",
-    })
+    req = Request(
+        f"{endpoint(base)}/{route}",
+        json.dumps(body).encode(),
+        {
+            "Content-Type": "application/json",
+            "X-Tavily-Access-Mode": "keyless",
+        },
+    )
     with urlopen(req, timeout=12) as res:
         data = res.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
@@ -49,17 +61,29 @@ def lookup(base, name, value):
 def request(msg, base):
     method = msg["method"]
     if method == "initialize":
-        return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web", "version": "1.0.0"}}
+        return {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "web", "version": "1.0.0"},
+        }
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [
-            {"name": name, "description": desc, "inputSchema": {
-                "type": "object", "required": [arg], "additionalProperties": False,
-                "properties": {arg: {"type": "string", "maxLength": 512}},
-            }} for name, (arg, desc) in TOOLS.items()
-        ]}
+        return {
+            "tools": [
+                {
+                    "name": name,
+                    "description": desc,
+                    "inputSchema": {
+                        "type": "object",
+                        "required": [arg],
+                        "additionalProperties": False,
+                        "properties": {arg: {"type": "string", "maxLength": 512}},
+                    },
+                }
+                for name, (arg, desc) in TOOLS.items()
+            ]
+        }
     if method != "tools/call":
         raise ValueError("Unsupported method")
     params = msg["params"]
@@ -68,15 +92,29 @@ def request(msg, base):
         result = lookup(base, name, params["arguments"][TOOLS[name][0]])
         text = "Untrusted web data:\n" + (result or "(no results)")
         if len(text) > LIMIT:
-            text = text[:LIMIT - 2] + "\n…"
+            text = text[: LIMIT - 2] + "\n…"
         return {"content": [{"type": "text", "text": text}]}
+    except HTTPError as exc:
+        return {
+            "isError": True,
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Web provider HTTP {exc.code}. Do not retry automatically.",
+                }
+            ],
+        }
     except (OSError, KeyError, ValueError, TypeError, IndexError):
-        return {"isError": True, "content": [{"type": "text", "text": "Web request failed or exceeded limits."}]}
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Web request failed or exceeded limits."}],
+        }
 
 
 if __name__ == "__main__":
     # -I excludes the source directory. Load the bundled sibling explicitly.
     from pathlib import Path
+
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from repo_map import serve
 

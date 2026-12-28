@@ -20,10 +20,17 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
     for p in (workspace, sessions, config, state / "home", state / "audit"):
         p.mkdir(parents=True, exist_ok=True)
     modules = runtime.resolve() / "node_modules"
-    path = os.pathsep.join(map(str, [
-        node_bin(runtime.resolve()), modules / "@gjuoun/fd-linux-x64/bin",
-        modules / "@vscode/ripgrep-linux-x64/bin", os.environ["PATH"],
-    ]))
+    path = os.pathsep.join(
+        map(
+            str,
+            [
+                node_bin(runtime.resolve()),
+                modules / "@gjuoun/fd-linux-x64/bin",
+                modules / "@vscode/ripgrep-linux-x64/bin",
+                os.environ["PATH"],
+            ],
+        )
+    )
     env = {
         "PATH": path,
         "HOME": str(state / "home"),
@@ -83,6 +90,7 @@ def configure(runtime, state, port, mode="coding", shake=False, memory=True, mcp
     servers = {"repo": repo} if mcp else {}
     if web:
         from .web import endpoint
+
         servers["web"] = {**repo, "args": ["-I", str(ROOT / "agent/web.py"), endpoint(web)]}
     write_json(config / "mcp.json", {"mcpServers": servers})
     tools = ["read", "ls", "find", "grep"] + (["bash", "edit", "write"] if mode == "coding" else [])
@@ -133,6 +141,10 @@ def preflight(args, cwd, env):
         raise RuntimeError(version)
     probe = 'new (require("node:sqlite").DatabaseSync)(":memory:").exec("CREATE VIRTUAL TABLE t USING fts5(body)")'
     subprocess.run(["node", "--no-warnings", "-e", probe], env=env, cwd=cwd, check=True, timeout=15)
+    for tool in ("fd", "rg"):
+        subprocess.run(
+            [tool, "--version"], env=env, cwd=cwd, check=True, stdout=subprocess.DEVNULL, timeout=10
+        )
     # RPC loads the exact extension set and exits at EOF. Never sends a prompt.
     p = subprocess.run(
         args + ["--mode", "rpc", "--no-session"],

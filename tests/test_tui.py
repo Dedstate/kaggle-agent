@@ -89,11 +89,11 @@ class Terminal(unittest.TestCase):
         while time.monotonic() < until:
             self.term._handle_tx_ack(self.term.get_stats()["tx_seq"])
             data = b"".join(buffers[0] for _, buffers in self.comm.frames if buffers)
-            if b"Guard & Verify" in data or proc.poll() is not None:
+            if "Guard · coding Oppi".encode() in data or proc.poll() is not None:
                 break
             time.sleep(0.1)
         self.assertIsNone(proc.poll(), data[-800:])
-        self.assertIn(b"Guard & Verify", data[-10000:])
+        self.assertIn("Guard · coding Oppi".encode(), data[-10000:])
         self.assertNotIn(b"Failed to load", data)
         self.term.close()
         self.assertIsNotNone(proc.poll())

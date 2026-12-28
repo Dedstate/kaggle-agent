@@ -66,6 +66,9 @@ export default function guard(pi: ExtensionAPI) {
     const name = event.toolName;
     try {
       if (!permitted.has(name)) throw Error("Tool disabled");
+      // A broken extension must never silently restore Pi's host shell.
+      if (name === "bash" && !pi.getAllTools().find(t => t.name === name)?.sourceInfo.path.endsWith("/oppi.ts"))
+        throw Error("Virtual shell unavailable");
       if (["ls","find","grep"].includes(name)) {
         const input = event.input as any;
         input.path = checkPath(input.path ?? ".", false, true);
