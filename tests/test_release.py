@@ -229,6 +229,9 @@ class Checks(Temp):
         self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
         with zipfile.ZipFile(io.BytesIO(payload)) as z:
             self.assertIn("agent/guard.ts", z.namelist())
+            self.assertIn("agent/chat.ts", z.namelist())
+            for asset in ("chat.css", "chat.js", "chat.html", "kernel.js"):
+                self.assertIn("agent/ui/" + asset, z.namelist())
             self.assertIn("skills/verify/SKILL.md", z.namelist())
             self.assertIn("package-lock.json", z.namelist())
             for name in z.namelist():

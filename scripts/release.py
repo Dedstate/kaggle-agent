@@ -16,7 +16,15 @@ def build(dest):
     nb = json.loads((ROOT / "notebooks/Kaggle_Launcher.ipynb").read_text())
     payload = io.BytesIO()
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as z:
-        for pattern in ("agent/*.py", "agent/*.ts", "skills/*/SKILL.md", "package*.json"):
+        for pattern in (
+            "agent/*.py",
+            "agent/*.ts",
+            "agent/ui/*.html",
+            "agent/ui/*.css",
+            "agent/ui/*.js",
+            "skills/*/SKILL.md",
+            "package*.json",
+        ):
             for p in sorted(ROOT.glob(pattern)):
                 z.writestr(
                     zipfile.ZipInfo(p.relative_to(ROOT).as_posix()),

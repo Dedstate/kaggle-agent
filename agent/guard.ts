@@ -48,13 +48,12 @@ export default function guard(pi: ExtensionAPI) {
       ...(event.payload as object), temperature: 0, seed: 42, cache_prompt: false,
     }));
   }
-  let hidden = true;
+  let hidden = false;
   function editor(ctx: any) {
-    if (ctx.hasUI && process.env.KA_COMPOSER)
+    if (ctx.hasUI)
       ctx.ui.setEditorComponent(hidden ? (t:any, theme:any, kb:any) => new HiddenEditor(t,theme,kb) : undefined);
   }
   pi.on("session_start", async (_,ctx) => {
-    editor(ctx);
     record("guard", "ready");
     ctx.ui.setStatus("guard", "Guard & Verify · " + process.env.KA_MODE);
   });

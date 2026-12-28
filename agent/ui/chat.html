@@ -1,0 +1,80 @@
+<section id="app" lang="ru" aria-label="Muse Glimmer">
+  <header>
+    <div class="brand"><span class="mark"></span>Muse Glimmer <small>1.5</small></div>
+    <div class="actions">
+      <button id="new" title="Новый чат" data-icon="plus"><span>Новый чат</span></button>
+      <button id="history" title="История чатов" data-icon="history" aria-expanded="false"></button>
+      <button id="terminal" title="Терминал Pi" data-icon="terminal" aria-pressed="false"></button>
+      <i></i>
+      <button id="expand" title="На весь экран" data-icon="expand"></button>
+    </div>
+  </header>
+  <div id="body">
+    <main>
+      <div id="scroll" tabindex="0">
+        <section id="welcome">
+          <div class="art" aria-hidden="true"></div>
+          <h1>С чего начнём?</h1>
+          <div class="suggestions">
+            <button
+              data-icon="folder"
+              data-prompt="Изучи структуру проекта и расскажи, как он устроен. С чего лучше начать знакомство с кодом?"
+            >
+              Разобрать проект
+            </button>
+            <button
+              data-icon="bug"
+              data-prompt="Помоги найти причину ошибки и предложи минимальное исправление. Вот что происходит: "
+            >
+              Найти ошибку
+            </button>
+            <button
+              data-icon="code"
+              data-prompt="Объясни, как работает этот код, и покажи пример использования:\n"
+            >
+              Объяснить код
+            </button>
+          </div>
+        </section>
+        <div id="feed" hidden></div>
+      </div>
+      <button id="down" data-icon="down" title="К последнему сообщению" hidden></button>
+      <footer>
+        <div id="composer">
+          <div id="file" hidden><span></span><button data-icon="x" title="Убрать файл"></button></div>
+          <textarea
+            id="kt-input"
+            aria-label="Сообщение"
+            rows="1"
+            autocomplete="off"
+            placeholder="Напишите сообщение…"
+            maxlength="48000"
+          ></textarea>
+          <div class="controls">
+            <button id="attach" data-icon="clip" title="Прикрепить текстовый файл до 12 КиБ"></button>
+            <input id="upload" type="file" hidden />
+            <button id="commands" data-icon="slash" title="Команды Pi" aria-expanded="false"></button>
+            <div class="spacer"></div>
+            <span id="hint">Shift + Enter для переноса</span>
+            <button id="send" data-icon="send" title="Отправить" disabled></button>
+          </div>
+        </div>
+        <div class="bottom">
+          <span id="status" role="status">Подключение…</span>
+          <button id="context" title="Использование контекста и параметры сеанса" aria-expanded="false">
+            <span></span><b>16K</b>
+          </button>
+        </div>
+      </footer>
+    </main>
+    <div id="stage" inert></div>
+  </div>
+  <div id="panel" hidden>
+    <div class="panel-top">
+      <strong>История чатов</strong><button title="Закрыть" data-icon="x"></button>
+    </div>
+    <input id="search" type="search" autocomplete="off" placeholder="Найти чат" aria-label="Найти чат" />
+    <div id="items"></div>
+  </div>
+  <div id="toast" role="status" hidden></div>
+</section>

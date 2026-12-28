@@ -1,15 +1,17 @@
-"""Binary Comm v3 from 06_tui_workbench, with local assets and isolated Pi environment."""
+"""Chat and terminal views of one Pi session over Jupyter Comm."""
 
 import asyncio
 import base64
 import collections
 import fcntl
+import json
 import os
 import pathlib
 import pty
 import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import termios
@@ -55,13 +57,37 @@ class KaggleCommTerminalV3:
         modules = pathlib.Path(base_cmd[0]).parents[1]
 
         def asset(name):
-            text = (modules / "@xterm" / name).read_text()
+            text = (modules / name).read_text()
             text = re.sub(r"//[#@]\s*sourceMappingURL=.*$", "", text, flags=re.MULTILINE)
             return re.sub(r"</(script|style)", r"<\/\1", text, flags=re.IGNORECASE)
 
-        self.css = asset("xterm/css/xterm.css")
-        self.js = asset("xterm/lib/xterm.js")
-        self.fit = asset("addon-fit/lib/addon-fit.js")
+        self.css = asset("@xterm/xterm/css/xterm.css")
+        self.js = asset("@xterm/xterm/lib/xterm.js")
+        self.fit = asset("@xterm/addon-fit/lib/addon-fit.js")
+        self.marked = asset("marked/lib/marked.umd.js")
+        # These CommonJS modules ship with the locked Pi runtime. Do not initialize
+        # highlight.js on the surrounding notebook or fetch grammars from a CDN.
+        self.highlight = asset("highlight.js/lib/core.js")
+        languages = (
+            "python",
+            "javascript",
+            "typescript",
+            "json",
+            "bash",
+            "sql",
+            "css",
+            "xml",
+            "cpp",
+            "java",
+        )
+        self.grammars = "\n".join(
+            f'hljs.registerLanguage("{lang}", library(function(module) {{\n'
+            + asset(f"highlight.js/lib/languages/{lang}.js")
+            + "\n}));"
+            for lang in languages
+        )
+        self._event_reader = None
+        self._channel = None
         self.closed = False
         self.uid = uuid.uuid4().hex[:10]
         self.base_cmd = list(base_cmd)
@@ -216,6 +242,16 @@ class KaggleCommTerminalV3:
             text = data.get("d")
             if text:
                 self._write_pty(str(text).encode("utf-8"))
+        elif mtype in ("prompt", "abort"):
+            if mtype == "prompt":
+                with self._tx_lock:
+                    self.stats["composer_submits"] += 1
+            if self._channel is not None:
+                request = {"kind": mtype, "text": str(data.get("d") or "")}
+                try:
+                    self._channel.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode())
+                except OSError:
+                    self._comm_send({"t": "chat", "kind": "exit"})
         elif mtype == "submit":
             text = str(data.get("d") or "")
             with self._tx_lock:
@@ -237,6 +273,14 @@ class KaggleCommTerminalV3:
             with self._tx_lock:
                 self._use_binary = ok
                 self.stats["binary_buffers"] = ok
+        elif mtype == "history":
+            self._comm_send({"t": "history", "items": self.history()})
+        elif mtype == "open_session":
+            key = data.get("key")
+            if isinstance(key, str) and any(item["key"] == key for item in self.history()):
+                self.start_pty(data.get("cols", 100), data.get("rows", 30), session=key)
+            else:
+                self._comm_send({"t": "chat", "kind": "missing"})
         elif mtype == "new_session":
             self.start_pty(int(data.get("cols", 100)), int(data.get("rows", 30)), resume=False)
         elif mtype == "resume_session":
@@ -307,7 +351,54 @@ class KaggleCommTerminalV3:
         except OSError:
             pass
 
-    def start_pty(self, cols=100, rows=30, resume=False):
+    def history(self):
+        items = []
+        for path in self.sessions.glob("*.jsonl"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with path.open() as stream:
+                    header = json.loads(stream.readline())
+                    if header.get("type") != "session":
+                        continue
+                    for line in stream:
+                        message = json.loads(line).get("message", {})
+                        if message.get("role") != "user":
+                            continue
+                        text = message.get("content", "")
+                        if isinstance(text, list):
+                            text = " ".join(
+                                c.get("text", "") for c in text if c.get("type") == "text"
+                            )
+                        items.append(
+                            {
+                                "title": " ".join(text.split())[:100],
+                                "key": path.name,
+                                "id": header.get("id"),
+                                "time": int(path.stat().st_mtime * 1000),
+                            }
+                        )
+                        break
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue
+        return sorted(items, key=lambda i: i["time"], reverse=True)
+
+    def _events(self, channel, stopped):
+        try:
+            with channel.makefile("rb") as stream:
+                for line in stream:
+                    if stopped.is_set():
+                        return
+                    event = json.loads(line)
+                    self._comm_send({"t": "chat", **event})
+        except (OSError, ValueError):
+            # The child may stop in the middle of a frame.
+            pass
+        finally:
+            if not stopped.is_set():
+                self._comm_send({"t": "chat", "kind": "exit"})
+
+    def start_pty(self, cols=100, rows=30, resume=False, session=None):
         if self.closed:
             return
         self.stop_pty()
@@ -319,11 +410,15 @@ class KaggleCommTerminalV3:
         self._ack_evt.set()
 
         cmd = list(self.base_cmd)
-        if resume and list(self.sessions.glob("*.jsonl")):
+        cmd += ["-e", str(pathlib.Path(__file__).with_name("chat.ts"))]
+        if session:
+            cmd += ["--session", str(self.sessions / session)]
+        elif resume and list(self.sessions.glob("*.jsonl")):
             cmd.append("--continue")
 
         master_fd, slave_fd = pty.openpty()
-        env = {"KA_COMPOSER": "1"}
+        channel, child = socket.socketpair()
+        env = {"KA_CHAT_FD": str(child.fileno())}
         env.update(
             {
                 "TERM": "xterm-256color",
@@ -346,19 +441,26 @@ class KaggleCommTerminalV3:
                 cwd=self.cwd,
                 env=env,
                 start_new_session=True,
-                close_fds=True,
+                pass_fds=(child.fileno(),),
             )
         except BaseException:
             os.close(master_fd)
+            channel.close()
             raise
         finally:
             os.close(slave_fd)
+            child.close()
+        self._channel = channel
         self._master_fd = master_fd
         self._set_winsize(rows, cols)
 
         self._stop_evt = threading.Event()
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
+        self._event_reader = threading.Thread(
+            target=self._events, args=(channel, self._stop_evt), daemon=True
+        )
+        self._event_reader.start()
 
     def _read_loop(self):
         fd = self._master_fd
@@ -412,7 +514,7 @@ class KaggleCommTerminalV3:
                         self._send_pty_chunk(bytes(buf))
                         buf.clear()
                         self._send_pty_chunk(
-                            b"\r\n\x1b[33m[Pi exited - click New or Resume]\x1b[0m\r\n"
+                            b"\r\n\x1b[33m[Pi exited - start a new chat or open history]\x1b[0m\r\n"
                         )
                         return
                     buf.extend(more)
@@ -427,7 +529,9 @@ class KaggleCommTerminalV3:
 
         if buf:
             self._send_pty_chunk(bytes(buf))
-        self._send_pty_chunk(b"\r\n\x1b[33m[Pi exited - click New or Resume]\x1b[0m\r\n")
+        self._send_pty_chunk(
+            b"\r\n\x1b[33m[Pi exited - start a new chat or open history]\x1b[0m\r\n"
+        )
 
     def close(self):
         self.closed = True
@@ -457,667 +561,52 @@ class KaggleCommTerminalV3:
             self._proc.wait(timeout=5)
         if self._reader_thread:
             self._reader_thread.join(timeout=1)
+        if self._channel:
+            self._channel.close()
+            self._channel = None
+        if self._event_reader:
+            self._event_reader.join(timeout=1)
         self._master_fd = None
         self._proc = None
 
     def show(self):
-        uid = self.uid
-        target = self.TARGET_NAME
+        ui = pathlib.Path(__file__).with_name("ui")
+        markup = (ui / "chat.html").read_text()
+        styles = (ui / "chat.css").read_text()
+        kernel = (ui / "kernel.js").read_text()
+        client = (ui / "chat.js").read_text()
+        # Keep CSS inside the widget and load dependencies from the pinned Runtime Store.
         html_doc = f"""
-<style>
-{self.css}
-#kt-root-{uid} {{
-  display: flex;
-  flex-direction: column;
-  height: 78vh;
-  min-height: 500px;
-  background: #0d1117;
-  border: 1px solid #30363d;
-  border-radius: 10px;
-  overflow: hidden;
-  font-family: system-ui, -apple-system, sans-serif;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-  box-sizing: border-box;
-}}
-#kt-root-{uid}.kt-portal-fs {{
-  position: fixed !important;
-  inset: 0 !important;
-  width: 100vw !important;
-  height: 100vh !important;
-  max-width: none !important;
-  max-height: none !important;
-  margin: 0 !important;
-  border-radius: 0 !important;
-  border: none !important;
-  z-index: 2147483647 !important;
-}}
-#kt-root-{uid} .kt-bar {{
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 12px;
-  background: #161b22;
-  border-bottom: 1px solid #21262d;
-  color: #c9d1d9;
-  font-size: 12.5px;
-  user-select: none;
-  flex-shrink: 0;
-  gap: 8px;
-}}
-#kt-root-{uid} .kt-title {{
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 600;
-  min-width: 0;
-}}
-#kt-root-{uid} .kt-dot {{
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: #7aa2f7;
-  box-shadow: 0 0 8px rgba(122, 162, 247, 0.7);
-  flex-shrink: 0;
-}}
-#kt-root-{uid} .kt-meta {{
-  color: #8b949e;
-  font-weight: 400;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}}
-#kt-root-{uid} .kt-actions {{
-  display: flex;
-  gap: 6px;
-  flex-shrink: 0;
-}}
-#kt-root-{uid} .kt-btn {{
-  background: #21262d;
-  color: #c9d1d9;
-  border: 1px solid #30363d;
-  border-radius: 6px;
-  padding: 4px 10px;
-  font-size: 12px;
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}}
-#kt-root-{uid} .kt-btn:hover {{ background: #30363d; }}
-#kt-root-{uid} .kt-btn.kt-active {{
-  background: #1c2d42;
-  border-color: #388bfd;
-  color: #79c0ff;
-}}
-#kt-root-{uid} .kt-btn.kt-primary {{
-  background: #1f6feb;
-  border-color: #388bfd;
-  color: #ffffff;
-}}
-#kt-root-{uid} .kt-btn.kt-primary:hover {{ background: #388bfd; }}
-#kt-root-{uid} .kt-stage {{
-  flex: 1;
-  padding: 8px 10px 4px 10px;
-  min-height: 0;
-  background: #0d1117;
-}}
-/* --- Гармоничная локальная строка ввода (0 ms) в стиле Warp / OpenCode --- */
-#kt-root-{uid} .kt-composer {{
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  padding: 9px 12px 10px 14px;
-  background: #0f141b;
-  border-top: 1px solid #21262d;
-  flex-shrink: 0;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}}
-#kt-root-{uid} .kt-composer:focus-within {{
-  background: #111822;
-  border-top-color: #388bfd;
-}}
-#kt-root-{uid} .kt-composer.kt-hidden {{
-  display: none;
-}}
-#kt-root-{uid} .kt-prompt-icon {{
-  color: #7aa2f7;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 14px;
-  font-weight: 700;
-  line-height: 22px;
-  user-select: none;
-  flex-shrink: 0;
-}}
-#kt-root-{uid} .kt-input {{
-  flex: 1;
-  background: transparent;
-  border: none;
-  outline: none;
-  resize: none;
-  color: #e6edf3;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13.5px;
-  line-height: 22px;
-  min-height: 22px;
-  max-height: 154px;
-  padding: 0;
-  margin: 0;
-  overflow-y: auto;
-  box-sizing: border-box;
-}}
-#kt-root-{uid} .kt-input::placeholder {{
-  color: #545d68;
-}}
-#kt-root-{uid} .kt-composer-right {{
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  padding-bottom: 1px;
-}}
-#kt-root-{uid} .kt-hint {{
-  color: #6e7681;
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  user-select: none;
-  white-space: nowrap;
-}}
-#kt-root-{uid} .kt-send {{
-  background: #238636;
-  border: 1px solid #2ea043;
-  color: #ffffff;
-  border-radius: 6px;
-  padding: 3px 10px;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  line-height: 18px;
-}}
-#kt-root-{uid} .kt-send:hover {{
-  background: #2ea043;
-}}
-</style>
-
-<div id="kt-anchor-{uid}">
-  <div id="kt-root-{uid}">
-    <div class="kt-bar">
-      <div class="kt-title">
-        <span class="kt-dot" id="kt-dot-{uid}"></span>
-        <span>Pi TUI · Muse Glimmer</span>
-        <span class="kt-meta" id="kt-meta-{uid}">connecting to kernel comm...</span>
-      </div>
-      <div class="kt-actions">
-        <button class="kt-btn kt-active" data-act="toggle_input" id="kt-inbtn-{uid}" title="Toggle 0ms local input bar (Alt+I)">Input</button>
-        <button class="kt-btn" data-act="esc" title="Interrupt generation (Esc)">Esc</button>
-        <button class="kt-btn" data-act="ctrlc" title="Send Ctrl+C">Ctrl+C</button>
-        <button class="kt-btn" data-act="resume" title="Resume last Pi session">Resume</button>
-        <button class="kt-btn" data-act="new" title="Start new Pi session">New</button>
-        <button class="kt-btn kt-primary" data-act="fs" id="kt-fsbtn-{uid}">Expand</button>
-      </div>
-    </div>
-    <div class="kt-stage" id="kt-stage-{uid}"></div>
-    <div class="kt-composer" id="kt-composer-{uid}">
-      <span class="kt-prompt-icon">❯</span>
-      <textarea
-        class="kt-input"
-        id="kt-input-{uid}"
-        rows="1"
-        spellcheck="false"
-        autocomplete="off"
-        placeholder="Напишите промпт или /команду (0 ms локально · Enter — отправить, Shift+Enter — новая строка)..."
-      ></textarea>
-      <div class="kt-composer-right">
-        <span class="kt-hint">Enter ↵ · ↑↓</span>
-        <button class="kt-send" id="kt-send-{uid}" title="Send to Pi (Enter)">Send</button>
-      </div>
-    </div>
-  </div>
-</div>
-
+<div id="ka-{self.uid}"></div>
 <script>
-(function() {{
-  if (typeof window.__KT_V3_CLEANUP__ === "function") {{
-    try {{ window.__KT_V3_CLEANUP__(); }} catch (_) {{}}
+(() => {{
+  const uid = "{self.uid}", targetName = "{self.TARGET_NAME}";
+  const mode = {json.dumps(self.extra_env.get("KA_MODE"))}, shake = {json.dumps(any("pi-shake" in a for a in self.base_cmd))};
+  const anchor = document.getElementById("ka-" + uid);
+  const host = document.createElement("div");
+  anchor.append(host);
+  const shadow = host.attachShadow({{mode:"open"}});
+  shadow.innerHTML = {json.dumps("<style>" + self.css + styles + "</style>" + markup, ensure_ascii=False)};
+  function library(factory) {{
+    const module = {{exports:{{}}}};
+    factory.call(window, module, module.exports, undefined);
+    return module.exports;
   }}
-
-  const uid = "{uid}";
-  const targetName = "{target}";
-  const anchor = document.getElementById("kt-anchor-" + uid);
-  const root = document.getElementById("kt-root-" + uid);
-  const stage = document.getElementById("kt-stage-" + uid);
-  const meta = document.getElementById("kt-meta-" + uid);
-  const dot = document.getElementById("kt-dot-" + uid);
-  const fsBtn = document.getElementById("kt-fsbtn-" + uid);
-  const inBtn = document.getElementById("kt-inbtn-" + uid);
-  const composer = document.getElementById("kt-composer-" + uid);
-  const inputEl = document.getElementById("kt-input-" + uid);
-  const sendBtn = document.getElementById("kt-send-" + uid);
-  if (!anchor || !root || !stage || !inputEl) return;
-
-  if (!window.__KT_XTERM_LOADED__) {{
-    const xMod = {{ exports: {{}} }};
-    (function(module, exports, define) {{
-      {self.js}
-    }}).call(window, xMod, xMod.exports, undefined);
-
-    const fMod = {{ exports: {{}} }};
-    (function(module, exports, define) {{
-      {self.fit}
-    }}).call(window, fMod, fMod.exports, undefined);
-
-    window.__KT_XTERM__ = xMod.exports.Terminal || window.Terminal;
-    window.__KT_FIT__ = fMod.exports.FitAddon || (window.FitAddon && window.FitAddon.FitAddon);
-    window.__KT_XTERM_LOADED__ = true;
-  }}
-
-  const Terminal = window.__KT_XTERM__;
-  const FitAddon = window.__KT_FIT__;
-  if (!Terminal || !FitAddon) {{
-    meta.textContent = "ERROR: xterm.js failed";
-    return;
-  }}
-
-  const term = new Terminal({{
-    cursorBlink: true,
-    cursorStyle: "bar",
-    fontSize: 13.5,
-    lineHeight: 1.25,
-    fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-    scrollback: 5000,
-    theme: {{
-      background: "#0d1117",
-      foreground: "#e6edf3",
-      cursor: "#7aa2f7",
-      selectionBackground: "#264f78",
-      black: "#15161e",
-      red: "#f7768e",
-      green: "#9ece6a",
-      yellow: "#e0af68",
-      blue: "#7aa2f7",
-      magenta: "#bb9af7",
-      cyan: "#7dcfff",
-      white: "#a9b1d6",
-      brightBlack: "#414868",
-      brightRed: "#f7768e",
-      brightGreen: "#9ece6a",
-      brightYellow: "#e0af68",
-      brightBlue: "#7aa2f7",
-      brightMagenta: "#bb9af7",
-      brightCyan: "#7dcfff",
-      brightWhite: "#c0caf5",
-    }},
+  const {{Terminal}} = library(function(module,exports,define) {{
+    {self.js}
   }});
-
-  const fitAddon = new FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(stage);
-
-  const stopBubble = (e) => e.stopPropagation();
-  root.addEventListener("keydown", stopBubble, false);
-  root.addEventListener("keyup", stopBubble, false);
-  root.addEventListener("keypress", stopBubble, false);
-  const onStageMouseDown = () => term.focus();
-  stage.addEventListener("mousedown", onStageMouseDown);
-
-  function findLiveKernel() {{
-    const app = window.jupyterapp;
-    const classic = window.Jupyter?.notebook?.kernel?.comm_manager;
-    if (!app && classic?.new_comm) {{
-      return {{ via: "classic", kernel: {{ createComm(target) {{
-        let channel;
-        return {{
-          open(info) {{
-            channel = classic.new_comm(target, info);
-            channel.on_msg(msg => this.onMsg(msg));
-          }},
-          send(data) {{ channel.send(data); }},
-          close() {{ channel?.close(); }}
-        }};
-      }} }} }};
-    }}
-    if (!app) return {{ kernel: null, via: "no_jupyterapp" }};
-    try {{
-      const cur = app.shell && app.shell.currentWidget;
-      const k1 = cur && cur.sessionContext && cur.sessionContext.session && cur.sessionContext.session.kernel;
-      if (k1 && typeof k1.createComm === "function") {{
-        return {{ kernel: k1, via: "shell.currentWidget" }};
-      }}
-    }} catch (_) {{}}
-    try {{
-      if (app.shell && typeof app.shell.widgets === "function") {{
-        const iter = app.shell.widgets("main");
-        if (iter) {{
-          if (typeof iter[Symbol.iterator] === "function") {{
-            for (const w of iter) {{
-              const k = w && w.sessionContext && w.sessionContext.session && w.sessionContext.session.kernel;
-              if (k && typeof k.createComm === "function") {{
-                return {{ kernel: k, via: "shell.widgets(for-of)" }};
-              }}
-            }}
-          }} else if (typeof iter.next === "function") {{
-            let w;
-            while ((w = iter.next())) {{
-              const k = w && w.sessionContext && w.sessionContext.session && w.sessionContext.session.kernel;
-              if (k && typeof k.createComm === "function") {{
-                return {{ kernel: k, via: "shell.widgets(lumino)" }};
-              }}
-            }}
-          }}
-        }}
-      }}
-    }} catch (_) {{}}
-    return {{ kernel: null, via: "not_found_in_jupyterapp" }};
-  }}
-
-  let comm = null;
-  let destroyed = false;
-  let isExpanded = false;
-  let modeTag = "";
-  let rttTag = "";
-  let binTag = "";
-  let lastAcked = 0;
-  let ackPendingSeq = 0;
-  let ackTimer = null;
-  let resizeTimer = null;
-
-  // Локальная история строки ввода (0 ms)
-  const history = [];
-  let histIdx = -1;
-  let draftBeforeHist = "";
-
-  function updateMeta() {{
-    const parts = [`${{term.cols}}x${{term.rows}}`];
-    if (binTag) parts.push(binTag);
-    if (rttTag) parts.push(rttTag);
-    if (modeTag) parts.push(modeTag);
-    meta.textContent = parts.join(" · ");
-  }}
-
-  function autoResizeInput() {{
-    inputEl.style.height = "22px";
-    const nextH = Math.min(inputEl.scrollHeight, 154);
-    inputEl.style.height = nextH + "px";
-  }}
-
-  function submitComposer() {{
-    if (destroyed || !comm) return;
-    const raw = inputEl.value;
-    const trimmed = raw.trim();
-    if (trimmed) {{
-      if (history.length === 0 || history[history.length - 1] !== raw) {{
-        history.push(raw);
-        if (history.length > 100) history.shift();
-      }}
-    }}
-    histIdx = -1;
-    draftBeforeHist = "";
-    comm.send({{ t: "submit", d: raw }});
-    inputEl.value = "";
-    autoResizeInput();
-    inputEl.focus();
-  }}
-
-  inputEl.addEventListener("input", () => {{
-    autoResizeInput();
-    if (histIdx !== -1) histIdx = -1;
+  const {{FitAddon}} = library(function(module,exports,define) {{
+    {self.fit}
   }});
-
-  inputEl.addEventListener("keydown", (e) => {{
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {{
-      e.preventDefault();
-      submitComposer();
-      return;
-    }}
-    if (e.key === "Escape") {{
-      if (!inputEl.value) {{
-        e.preventDefault();
-        if (comm) comm.send({{ t: "i", d: "\\x1b" }});
-      }}
-      return;
-    }}
-    if (e.key === "c" && e.ctrlKey && !e.metaKey && !e.altKey) {{
-      const hasSel = inputEl.selectionStart !== inputEl.selectionEnd;
-      if (!hasSel && comm) {{
-        e.preventDefault();
-        comm.send({{ t: "i", d: "\\x03" }});
-      }}
-      return;
-    }}
-    if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey) {{
-      const beforeCursor = inputEl.value.slice(0, inputEl.selectionStart);
-      if (!beforeCursor.includes("\\n") && history.length > 0) {{
-        e.preventDefault();
-        if (histIdx === -1) {{
-          draftBeforeHist = inputEl.value;
-          histIdx = history.length - 1;
-        }} else if (histIdx > 0) {{
-          histIdx -= 1;
-        }}
-        inputEl.value = history[histIdx];
-        autoResizeInput();
-        inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
-      }}
-      return;
-    }}
-    if (e.key === "ArrowDown" && !e.shiftKey && !e.altKey && !e.ctrlKey && histIdx !== -1) {{
-      const afterCursor = inputEl.value.slice(inputEl.selectionEnd);
-      if (!afterCursor.includes("\\n")) {{
-        e.preventDefault();
-        if (histIdx < history.length - 1) {{
-          histIdx += 1;
-          inputEl.value = history[histIdx];
-        }} else {{
-          histIdx = -1;
-          inputEl.value = draftBeforeHist;
-        }}
-        autoResizeInput();
-        inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
-      }}
-      return;
-    }}
+  const marked = library(function(module,exports,define) {{
+    {self.marked}
   }});
-
-  sendBtn.addEventListener("click", () => submitComposer());
-
-  // Alt+I переключает фокус в локальную строку ввода из любого места виджета
-  const onRootHotkey = (e) => {{
-    if (e.altKey && (e.key === "i" || e.key === "I")) {{
-      e.preventDefault();
-      if (composer.classList.contains("kt-hidden")) {{
-        composer.classList.remove("kt-hidden");
-        inBtn.classList.add("kt-active");
-        setTimeout(() => syncSize(), 30);
-      }}
-      inputEl.focus();
-    }}
-  }};
-  root.addEventListener("keydown", onRootHotkey, true);
-
-  function b64ToBytes(b64) {{
-    const bin = atob(b64);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    return arr;
-  }}
-
-  function toUint8(buf) {{
-    if (buf instanceof Uint8Array) return buf;
-    if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
-    if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    return null;
-  }}
-
-  function scheduleAck(seq) {{
-    if (seq > ackPendingSeq) ackPendingSeq = seq;
-    if (!ackTimer && ackPendingSeq > lastAcked) {{
-      ackTimer = setTimeout(() => {{
-        ackTimer = null;
-        if (!destroyed && comm && ackPendingSeq > lastAcked) {{
-          lastAcked = ackPendingSeq;
-          comm.send({{ t: "a", s: lastAcked }});
-        }}
-      }}, 16);
-    }}
-  }}
-
-  term.onData((data) => {{
-    if (!destroyed && comm && data) {{
-      comm.send({{ t: "i", d: data }});
-    }}
+  const hljs = library(function(module,exports,window) {{
+    {self.highlight}
   }});
-
-  const onStagePaste = (e) => {{
-    const text = (e.clipboardData || window.clipboardData)?.getData("text");
-    if (text && comm) {{
-      e.preventDefault();
-      e.stopPropagation();
-      comm.send({{ t: "i", d: text.replace(/\\r?\\n/g, "\\r") }});
-    }}
-  }};
-  stage.addEventListener("paste", onStagePaste, true);
-
-  const syncSize = () => {{
-    if (destroyed) return;
-    try {{
-      fitAddon.fit();
-      updateMeta();
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {{
-        resizeTimer = null;
-        if (comm) comm.send({{ t: "r", cols: term.cols, rows: term.rows }});
-      }}, 40);
-    }} catch (_) {{}}
-  }};
-
-  function enterPortalExpand() {{
-    document.body.appendChild(root);
-    root.classList.add("kt-portal-fs");
-    isExpanded = true;
-    modeTag = "overlay";
-    fsBtn.textContent = "Collapse";
-    setTimeout(() => {{
-      syncSize();
-      if (!composer.classList.contains("kt-hidden")) inputEl.focus();
-      else term.focus();
-    }}, 50);
-  }}
-
-  function exitPortalExpand() {{
-    root.classList.remove("kt-portal-fs");
-    if (anchor.isConnected) anchor.appendChild(root);
-    isExpanded = false;
-    modeTag = "";
-    fsBtn.textContent = "Expand";
-    setTimeout(() => {{ syncSize(); }}, 50);
-  }}
-
-  root.querySelectorAll(".kt-btn").forEach((btn) => {{
-    btn.addEventListener("click", () => {{
-      const act = btn.dataset.act;
-      if (act === "fs") {{
-        if (isExpanded) exitPortalExpand();
-        else enterPortalExpand();
-        return;
-      }}
-      if (act === "toggle_input") {{
-        const hidden = composer.classList.toggle("kt-hidden");
-        inBtn.classList.toggle("kt-active", !hidden);
-        setTimeout(() => {{
-          syncSize();
-          if (hidden) term.focus();
-          else inputEl.focus();
-        }}, 30);
-        return;
-      }}
-      if (!comm) return;
-      if (act === "ctrlc") {{
-        comm.send({{ t: "i", d: "\\x03" }});
-      }} else if (act === "esc") {{
-        comm.send({{ t: "i", d: "\\x1b" }});
-      }} else if (act === "new") {{
-        term.reset();
-        comm.send({{ t: "new_session", cols: term.cols, rows: term.rows }});
-      }} else if (act === "resume") {{
-        term.reset();
-        comm.send({{ t: "resume_session", cols: term.cols, rows: term.rows }});
-      }}
-      if (!composer.classList.contains("kt-hidden")) inputEl.focus();
-      else term.focus();
-    }});
-  }});
-
-  const ro = new ResizeObserver(() => syncSize());
-  ro.observe(stage);
-
-  fitAddon.fit();
-  const found = findLiveKernel();
-  if (!found.kernel) {{
-    dot.style.background = "#f7768e";
-    meta.textContent = `Comm unavailable (${{found.via}})`;
-    return;
-  }}
-
-  try {{
-    comm = found.kernel.createComm(targetName);
-    comm.onMsg = (msg) => {{
-      if (destroyed) return;
-      const d = (msg && msg.content && msg.content.data) || {{}};
-      if (d.t === "o") {{
-        const seq = d.s || 0;
-        let bytes = null;
-        if (msg.buffers && msg.buffers.length > 0) {{
-          bytes = toUint8(msg.buffers[0]);
-        }} else if (d.b) {{
-          bytes = b64ToBytes(d.b);
-        }}
-        if (bytes) {{
-          term.write(bytes, () => scheduleAck(seq));
-        }}
-      }} else if (d.t === "bin_probe") {{
-        const ok = Boolean(msg.buffers && msg.buffers.length > 0 && toUint8(msg.buffers[0])?.byteLength === 4);
-        binTag = ok ? "binary" : "b64";
-        comm.send({{ t: "bin_ok", ok }});
-        comm.send({{ t: "ping", ts: performance.now() }});
-        updateMeta();
-      }} else if (d.t === "pong") {{
-        const rtt = Math.round(performance.now() - Number(d.ts || 0));
-        rttTag = `${{rtt}}ms`;
-        comm.send({{ t: "rtt", ms: rtt }});
-        updateMeta();
-      }}
-    }};
-
-    comm.open({{
-      uid: uid,
-      cols: term.cols,
-      rows: term.rows,
-      info: {{ via: found.via, kernel_name: found.kernel.name || "" }},
-    }});
-    dot.style.background = "#9ece6a";
-    dot.style.boxShadow = "0 0 8px rgba(158, 206, 106, 0.7)";
-    updateMeta();
-    inputEl.focus();
-  }} catch (err) {{
-    dot.style.background = "#f7768e";
-    meta.textContent = "Comm error: " + String(err);
-  }}
-
-  window.__KT_V3_CLEANUP__ = () => {{
-    destroyed = true;
-    if (ackTimer) clearTimeout(ackTimer);
-    if (resizeTimer) clearTimeout(resizeTimer);
-    ro.disconnect();
-    root.removeEventListener("keydown", stopBubble, false);
-    root.removeEventListener("keyup", stopBubble, false);
-    root.removeEventListener("keypress", stopBubble, false);
-    root.removeEventListener("keydown", onRootHotkey, true);
-    stage.removeEventListener("mousedown", onStageMouseDown);
-    stage.removeEventListener("paste", onStagePaste, true);
-    try {{ if (comm) comm.close(); }} catch (_) {{}}
-    try {{ term.dispose(); }} catch (_) {{}}
-    if (root.parentNode === document.body) root.remove();
-  }};
+  {self.grammars}
+  {kernel}
+  {client}
 }})();
-</script>
-"""
+</script>"""
         display(HTML(html_doc))

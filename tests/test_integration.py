@@ -39,7 +39,7 @@ class Model(BaseHTTPRequestHandler):
             }
             finish = "tool_calls"
         else:
-            delta, finish = {"content": "DONE"}, "stop"
+            delta, finish = {"content": getattr(self.server, "answer", "DONE")}, "stop"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -52,6 +52,10 @@ class Model(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "delta": d, "finish_reason": stop}],
             }
             self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+            if "content" in d and hasattr(self.server, "pause"):
+                self.wfile.flush()
+                if self.server.pause.wait(12):
+                    return
         self.wfile.write(b"data: [DONE]\n\n")
 
 

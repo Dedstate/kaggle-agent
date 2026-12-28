@@ -1,5 +1,6 @@
 """Binary Comm, backpressure and real PTY. No external server or GPU."""
 
+import json
 import tempfile
 import time
 import unittest
@@ -59,6 +60,25 @@ class Terminal(unittest.TestCase):
         self.term._send_pty_chunk(b"ok")
         self.assertEqual(self.comm.frames[-1], ({"t": "o", "s": 9, "b": "b2s="}, None))
         self.assertEqual(self.term.get_stats()["inflight_bytes"], 2)
+
+    def test_history(self):
+        folder = self.term.sessions
+        header = {"type": "session", "id": "abc"}
+        user = {
+            "type": "message",
+            "message": {"role": "user", "content": [{"type": "text", "text": "  О проекте\n"}]},
+        }
+        file = folder / "test.jsonl"
+        file.write_text(json.dumps(header) + "\n" + json.dumps(user) + "\n")
+        (folder / "link.jsonl").symlink_to(file)
+        (folder / "bad.jsonl").write_text("unexpected")
+        self.term._comm = self.comm
+        items = self.term.history()
+        self.assertEqual([(i["id"], i["title"]) for i in items], [("abc", "О проекте")])
+        for key in ["link.jsonl", "../sessions/test.jsonl", "bad.jsonl"]:
+            self.term._on_comm_msg({"content": {"data": {"t": "open_session", "key": key}}})
+            self.assertEqual(self.comm.frames[-1][0]["kind"], "missing")
+        self.assertIsNone(self.term._proc)
 
     def test_pi_pty(self):
         self.term._on_comm_open(self.comm, {"content": {"data": {"uid": self.term.uid}}})
