@@ -191,10 +191,10 @@ def launch(
             "inference": profile,
         }
         try:
-            if tavily_key:
+            if web:
                 from .web import Relay
 
-                session.relay = Relay(work / "web.sock", web)
+                session.relay = Relay(work / "web.sock", web, tavily_key)
                 options["web_socket"] = session.relay.server_address
             session.launch(inputs, speculative, options, action, archive, project, state_dataset)
             if action == "chat":

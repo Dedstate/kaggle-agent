@@ -119,7 +119,7 @@ printf '%s' "$BASH_VERSION" > native.txt
         client = Mock()
         client.UserSecretsClient.return_value.get_secret.return_value = secret
         with patch.dict(sys.modules, {"kaggle_secrets": client}):
-            relay = web.Relay(self.state / "test.sock", web.TAVILY)
+            relay = web.Relay(self.state / "test.sock", web.TAVILY, True)
         self.addCleanup(relay.close)
         client.UserSecretsClient.return_value.get_secret.assert_called_once_with("TAVILY_API_KEY")
         args, _, env = configure(
@@ -161,6 +161,17 @@ printf '%s' "$BASH_VERSION" > native.txt
             self.assertIn("[redacted]", str(result))
         with self.assertRaises(ValueError):
             web.lookup("https://example.org", "search", "query", secret)
+
+    def test_keyless_relay_rate_limit(self):
+        relay = web.Relay(self.state / "test.sock", web.TAVILY, False)
+        self.addCleanup(relay.close)
+        configure(ROOT, self.state, 1, web=web.TAVILY, web_socket=relay.server_address, bash="off")
+        error = HTTPError(web.TAVILY, 429, "rate limited", {"Retry-After": "600"}, None)
+        with patch.object(web, "urlopen", side_effect=error) as send:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429.*600"):
+                web.check(self.config / "mcp.json")
+            send.assert_called_once()
+            self.assertIn("keyless", str(send.call_args.args[0].headers))
 
     def test_rate_limit(self):
         provider = web.Provider(web.TAVILY)

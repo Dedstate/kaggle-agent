@@ -208,15 +208,18 @@ def check(config):
 class Relay(socketserver.UnixStreamServer):
     """Only the notebook process holds the API key. Forward JSON, never credentials."""
 
-    def __init__(self, path, base):
-        if endpoint(base) != TAVILY:
-            raise ValueError("Use the official Tavily endpoint with Kaggle Secrets")
-        from kaggle_secrets import UserSecretsClient
+    def __init__(self, path, base, use_key):
+        key = None
+        if use_key:
+            if endpoint(base) != TAVILY:
+                raise ValueError("Use the official Tavily endpoint with Kaggle Secrets")
+            from kaggle_secrets import UserSecretsClient
 
-        key = UserSecretsClient().get_secret("TAVILY_API_KEY")
-        if not key or not key.strip():
-            raise ValueError("Attach TAVILY_API_KEY in Kaggle Secrets")
-        self.provider = Provider(base, key.strip())
+            key = UserSecretsClient().get_secret("TAVILY_API_KEY")
+            if not key or not key.strip():
+                raise ValueError("Attach TAVILY_API_KEY in Kaggle Secrets")
+            key = key.strip()
+        self.provider = Provider(base, key)
         super().__init__(str(path), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
