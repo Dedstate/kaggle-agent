@@ -1,0 +1,22 @@
+# User state, models, and runtime outputs are never source code.
+*.gguf
+*.ggml
+*.safetensors
+*.bin
+*.zip
+*.jsonl
+*.log
+.env
+.env.*
+auth.json
+kaggle.json
+manifest.json
+baseline_b*/
+state/
+sessions/
+uploads/
+exports/
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+node_modules/
