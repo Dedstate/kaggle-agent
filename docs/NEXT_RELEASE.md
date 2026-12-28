@@ -43,5 +43,6 @@
 - https://arxiv.org/html/2508.21433v3
 - https://huggingface.co/blog/harness-hub/introducing-oppi-a-pi-plugin-optimized-for-the-har
 - https://dev.meta.ai/docs/muse-glimmer/settings
-- https://github.com/brave/brave-search-mcp-server
+- https://docs.tavily.com/documentation/mcp
+- https://docs.tavily.com/documentation/keyless
 - https://github.com/modelcontextprotocol/servers/tree/main/src/fetch
