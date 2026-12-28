@@ -77,6 +77,10 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         pump(0.3)
         assert field.input_value() == ""
         assert ui("#context b").inner_text().endswith("256K")
+        field.press("ArrowUp")
+        assert "Сохрани результат в answer.py." in field.input_value()
+        field.press("ArrowDown")
+        assert field.input_value() == ""
         assert ui(".syntax-number").inner_text() == "346"
         assert ui(".snippet pre").inner_text() == "print(346)"
         assert len(s.requests) == 2 and "Сколько" in str(s.requests[0]["messages"])

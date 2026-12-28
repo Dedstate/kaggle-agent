@@ -1,3 +1,11 @@
+const TOAST_MS = 3200;
+const STARTUP_TIMEOUT_MS = 15_000;
+const PROMPT_TIMEOUT_MS = 8000;
+const RESIZE_DELAY_MS = 60;
+const ACK_DELAY_MS = 16;
+const MAX_ATTACHMENT_BYTES = 12 * 1024;
+const MAX_HIGHLIGHT_CHARS = 24_000;
+
 const $ = (selector) => shadow.querySelector(selector);
 const app = $("#app"),
   feed = $("#feed"),
@@ -100,8 +108,24 @@ function notify(text) {
   $("#toast").textContent = text;
   $("#toast").hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("#toast").hidden = true), 3200);
+  toastTimer = setTimeout(() => ($("#toast").hidden = true), TOAST_MS);
 }
+
+function copyWithSelection(text) {
+  const previous = shadow.activeElement;
+  const field = node("textarea");
+  field.style.position = "absolute";
+  field.value = text;
+  app.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    field.remove();
+    previous?.focus({ preventScroll: true });
+  }
+}
+
 function copyButton(text, label) {
   const b = node("button", "copy", label);
   b.prepend(icon("copy", 15));
@@ -109,31 +133,17 @@ function copyButton(text, label) {
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      const previous = shadow.activeElement;
-      const field = node("textarea");
-      field.style.position = "absolute";
-      field.value = text;
-      app.append(field);
-      field.select();
-      let ok = false;
-      try {
-        ok = document.execCommand("copy");
-      } finally {
-        field.remove();
-        previous?.focus({ preventScroll: true });
-      }
-      if (!ok) return notify("Копирование запрещено браузером");
+      if (!copyWithSelection(text)) return notify("Копирование запрещено браузером");
     }
     notify("Скопировано");
   };
   return b;
 }
 
-// Read tokens from the pinned highlight.js 10 emitter. Keep code as plain text
-// while streaming, for unknown languages and if the grammar cannot parse it.
+// Highlight only complete snippets. Streaming text can end mid-token.
 function snippet(text, lang) {
   const pre = node("pre", "", text);
-  if (stream || !lang || text.length > 24000 || !hljs.getLanguage(lang)) return pre;
+  if (stream || !lang || text.length > MAX_HIGHLIGHT_CHARS || !hljs.getLanguage(lang)) return pre;
   function paint(token) {
     if (typeof token === "string") return document.createTextNode(token);
     const el = node("span", "syntax-" + token.kind);
@@ -150,7 +160,35 @@ function snippet(text, lang) {
   return pre;
 }
 
-// Use the lexer already shipped with Pi. Model text never enters innerHTML.
+function renderList(token) {
+  const list = node(token.ordered ? "ol" : "ul");
+  if (token.ordered) list.start = token.start;
+  for (const item of token.items) {
+    const li = node("li");
+    if (item.task) li.append(item.checked ? "☑ " : "☐ ");
+    render(item.tokens, li);
+    list.append(li);
+  }
+  return list;
+}
+
+function renderTable(token) {
+  const wrap = node("div", "grid");
+  const table = node("table");
+  for (const row of [token.header, ...token.rows]) {
+    const tr = node("tr");
+    for (const cell of row) {
+      const td = node(row === token.header ? "th" : "td");
+      render(cell.tokens, td);
+      tr.append(td);
+    }
+    table.append(tr);
+  }
+  wrap.append(table);
+  return wrap;
+}
+
+// Model text never enters innerHTML.
 function render(tokens, parent) {
   for (const t of tokens || []) {
     const inline = {
@@ -175,31 +213,9 @@ function render(tokens, parent) {
       block.append(bar, snippet(t.text, t.lang?.split(/\s/)[0]));
       parent.append(block);
     } else if (t.type === "codespan") parent.append(node("code", "", t.text));
-    else if (t.type === "list") {
-      const list = node(t.ordered ? "ol" : "ul");
-      if (t.ordered) list.start = t.start;
-      for (const item of t.items) {
-        const li = node("li");
-        if (item.task) li.append(item.checked ? "☑ " : "☐ ");
-        render(item.tokens, li);
-        list.append(li);
-      }
-      parent.append(list);
-    } else if (t.type === "table") {
-      const wrap = node("div", "grid"),
-        table = node("table");
-      for (const row of [t.header, ...t.rows]) {
-        const tr = node("tr");
-        for (const cell of row) {
-          const td = node(row === t.header ? "th" : "td");
-          render(cell.tokens, td);
-          tr.append(td);
-        }
-        table.append(tr);
-      }
-      wrap.append(table);
-      parent.append(wrap);
-    } else if (t.type === "link" && /^https?:\/\//i.test(t.href)) {
+    else if (t.type === "list") parent.append(renderList(t));
+    else if (t.type === "table") parent.append(renderTable(t));
+    else if (t.type === "link" && /^https?:\/\//i.test(t.href)) {
       const a = node("a");
       a.href = t.href;
       a.target = "_blank";
@@ -270,9 +286,10 @@ function refresh() {
   send.disabled = running ? !busy : !ready || (!input.value.trim() && !attachment);
   input.readOnly = launching && !!session;
   $("#attach").disabled = input.readOnly;
-  $("#new").disabled = running || launching || !comm;
+  const switchingDisabled = running || launching || !comm;
+  $("#new").disabled = switchingDisabled;
   $("#commands").disabled = running || !ready;
-  $("#history").disabled = running || launching || !comm;
+  $("#history").disabled = switchingDisabled;
   if (running) setStatus("Генерация", "busy");
   else if (ready) setStatus("На связи", "ready");
 }
@@ -332,22 +349,43 @@ function wait(label) {
   thinking.lastChild.textContent = label;
   feed.append(thinking);
 }
+function loadSession(event) {
+  if (session && session !== event.session) {
+    const saved = drafts.get(event.session);
+    edit(saved?.text || "");
+    attach(saved?.file);
+  }
+  clearTimeout(timer);
+  launching = false;
+  ready = true;
+  session = event.session;
+  feed.replaceChildren();
+  sent = stream = null;
+  busy = pending = false;
+  feed.hidden = true;
+  $("#welcome").hidden = false;
+  event.rows.forEach(row);
+  context(event.usage);
+  follow(true);
+}
+
 let paint = 0;
+function appendDelta(text) {
+  thinking.remove();
+  if (!stream) stream = answer();
+  stream.text += text;
+  if (paint) return;
+  paint = requestAnimationFrame(() => {
+    paint = 0;
+    if (stream) markdown(stream.body, stream.text);
+    follow();
+  });
+}
+
 function chat(e) {
   switch (e.kind) {
     case "ready":
-      clearTimeout(timer);
-      launching = false;
-      ready = true;
-      session = e.session;
-      feed.replaceChildren();
-      sent = stream = null;
-      busy = pending = false;
-      feed.hidden = true;
-      $("#welcome").hidden = false;
-      e.rows.forEach(row);
-      context(e.usage);
-      follow(true);
+      loadSession(e);
       break;
     case "busy":
       busy = true;
@@ -358,15 +396,7 @@ function chat(e) {
       wait("Выполняю " + e.name + "…");
       break;
     case "delta":
-      thinking.remove();
-      if (!stream) stream = answer();
-      stream.text += e.text;
-      if (!paint)
-        paint = requestAnimationFrame(() => {
-          paint = 0;
-          if (stream) markdown(stream.body, stream.text);
-          follow();
-        });
+      appendDelta(e.text);
       return;
     case "message":
       thinking.remove();
@@ -442,7 +472,7 @@ function resize() {
   fit.fit();
   app.style.setProperty("--offset", $("footer").offsetHeight + 5 + "px");
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => comm?.send({ t: "r", ...dims() }), 60);
+  resizeTimer = setTimeout(() => comm?.send({ t: "r", ...dims() }), RESIZE_DELAY_MS);
   follow();
 }
 const observer = new ResizeObserver(resize);
@@ -469,20 +499,22 @@ $("#expand").onclick = () => {
 term.onData((d) => {
   if (comm) comm.send({ t: "i", d });
 });
+function frameBytes(buffer, fallback) {
+  if (!buffer) return Uint8Array.from(atob(fallback || ""), (ch) => ch.charCodeAt(0));
+  if (ArrayBuffer.isView(buffer)) return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  return new Uint8Array(buffer);
+}
+
 function output(msg, d) {
-  const b = msg.buffers?.[0];
-  const bytes = b
-    ? ArrayBuffer.isView(b)
-      ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
-      : new Uint8Array(b)
-    : Uint8Array.from(atob(d.b || ""), (ch) => ch.charCodeAt(0));
+  const bytes = frameBytes(msg.buffers?.[0], d.b);
+  // Acknowledge only after xterm has consumed the bytes.
   term.write(bytes, () => {
     seq = Math.max(seq, d.s);
-    if (!ackTimer)
-      ackTimer = setTimeout(() => {
-        ackTimer = null;
-        comm?.send({ t: "a", s: seq });
-      }, 16);
+    if (ackTimer) return;
+    ackTimer = setTimeout(() => {
+      ackTimer = null;
+      comm?.send({ t: "a", s: seq });
+    }, ACK_DELAY_MS);
   });
 }
 
@@ -575,12 +607,11 @@ function starting() {
   setStatus("Запускаю Pi…", "loading");
   clearTimeout(timer);
   timer = setTimeout(() => {
-    if (!ready) {
-      launching = false;
-      refresh();
-      setStatus("Проверьте запуск в терминале", "error");
-    }
-  }, 15000);
+    if (ready) return;
+    launching = false;
+    refresh();
+    setStatus("Проверьте запуск в терминале", "error");
+  }, STARTUP_TIMEOUT_MS);
 }
 const drafts = new Map();
 function restart(key) {
@@ -608,7 +639,7 @@ $("#upload").onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   e.target.value = "";
-  if (file.size > 12288) return notify("Размер файла превышает 12 КиБ");
+  if (file.size > MAX_ATTACHMENT_BYTES) return notify("Размер файла превышает 12 КиБ");
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
     if (!text.trim() || text.includes("\0")) throw Error();
@@ -678,7 +709,7 @@ function submit() {
     recover();
     refresh();
     notify("Нет подтверждения. Проверьте терминал Pi");
-  }, 8000);
+  }, PROMPT_TIMEOUT_MS);
 }
 send.onclick = () => (busy ? interrupt() : submit());
 input.onkeydown = (e) => {
@@ -686,25 +717,22 @@ input.onkeydown = (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     submit();
-  } else if (e.ctrlKey && e.key === "c" && input.selectionStart === input.selectionEnd) {
-    interrupt();
-  } else if (
-    !e.shiftKey &&
-    !e.ctrlKey &&
-    !e.metaKey &&
-    !e.altKey &&
-    input.selectionStart === input.selectionEnd
-  ) {
-    const previous = e.key === "ArrowUp" && !input.value.slice(0, input.selectionStart).includes("\n");
-    const next = e.key === "ArrowDown" && !input.value.slice(input.selectionEnd).includes("\n");
-    const prompts = Array.from(feed.querySelectorAll(".user")).reverse();
-    if ((previous && historyIndex + 1 < prompts.length) || (next && historyIndex >= 0)) {
-      e.preventDefault();
-      if (historyIndex === -1) draft = input.value;
-      historyIndex += previous ? 1 : -1;
-      edit(historyIndex === -1 ? draft : prompts[historyIndex].prompt);
-    }
+    return;
   }
+  if (input.selectionStart !== input.selectionEnd) return;
+  if (e.ctrlKey && e.key === "c") return interrupt();
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const previous = e.key === "ArrowUp" && !input.value.slice(0, input.selectionStart).includes("\n");
+  const next = e.key === "ArrowDown" && !input.value.slice(input.selectionEnd).includes("\n");
+  if (!previous && !next) return;
+  const prompts = Array.from(feed.querySelectorAll(".user")).reverse();
+  if (previous && historyIndex + 1 >= prompts.length) return;
+  if (next && historyIndex < 0) return;
+  e.preventDefault();
+  if (historyIndex === -1) draft = input.value;
+  historyIndex += previous ? 1 : -1;
+  edit(historyIndex === -1 ? draft : prompts[historyIndex].prompt);
 };
 for (const name of ["keydown", "keyup", "keypress"]) {
   app.addEventListener(name, (e) => {
@@ -732,6 +760,36 @@ function disconnected() {
   setStatus("Нет связи с ядром Jupyter", "error");
   refresh();
 }
+function receiveFrame(msg) {
+  if (destroyed) return;
+  const d = msg.content?.data || {};
+  switch (d.t) {
+    case "o":
+      output(msg, d);
+      break;
+    case "chat":
+      chat(d);
+      break;
+    case "history":
+      history = d.items;
+      if (panelButton === $("#history")) listChats();
+      break;
+    case "bin_probe": {
+      const ok = msg.buffers?.[0]?.byteLength === 4;
+      transport = ok ? "Binary Comm" : "Base64";
+      comm.send({ t: "bin_ok", ok });
+      comm.send({ t: "ping", ts: performance.now() });
+      break;
+    }
+    case "pong": {
+      const ms = Math.round(performance.now() - d.ts);
+      rtt = ms + " мс";
+      comm.send({ t: "rtt", ms });
+      break;
+    }
+  }
+}
+
 function connect() {
   const { kernel, via } = findLiveKernel();
   if (!kernel) {
@@ -741,42 +799,7 @@ function connect() {
   starting();
   comm = kernel.createComm(targetName);
   comm.onClose = disconnected;
-  comm.onMsg = (msg) => {
-    if (destroyed) return;
-    const d = msg.content?.data || {};
-    switch (d.t) {
-      case "o":
-        output(msg, d);
-        break;
-      case "chat":
-        if (d.kind === "ready" && session !== d.session) {
-          const saved = drafts.get(d.session);
-          if (session) {
-            edit(saved?.text || "");
-            attach(saved?.file);
-          }
-        }
-        chat(d);
-        break;
-      case "history":
-        history = d.items;
-        if (panelButton === $("#history")) listChats();
-        break;
-      case "bin_probe": {
-        const ok = msg.buffers?.[0]?.byteLength === 4;
-        transport = ok ? "Binary Comm" : "Base64";
-        comm.send({ t: "bin_ok", ok });
-        comm.send({ t: "ping", ts: performance.now() });
-        break;
-      }
-      case "pong": {
-        const ms = Math.round(performance.now() - d.ts);
-        rtt = ms + " мс";
-        comm.send({ t: "rtt", ms });
-        break;
-      }
-    }
-  };
+  comm.onMsg = receiveFrame;
   comm.open({ uid, ...dims(), info: { via, kernel_name: kernel.name || "" } });
 }
 function cleanup() {

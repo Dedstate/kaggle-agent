@@ -1,6 +1,7 @@
 """Binary Comm, backpressure and real PTY. No external server or GPU."""
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -60,6 +61,19 @@ class Terminal(unittest.TestCase):
         self.term._send_pty_chunk(b"ok")
         self.assertEqual(self.comm.frames[-1], ({"t": "o", "s": 9, "b": "b2s="}, None))
         self.assertEqual(self.term.get_stats()["inflight_bytes"], 2)
+
+    def test_final_pty_bytes_precede_a_single_exit_notice(self):
+        reader, writer = os.pipe()
+        self.term._master_fd = reader
+        self.term._comm = self.comm
+        self.term._use_binary = True
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(b"last")
+        self.term._read_loop()
+        frames = [buffers[0] for _, buffers in self.comm.frames]
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0], b"last")
+        self.assertIn(b"Pi exited", frames[1])
 
     def test_history(self):
         folder = self.term.sessions
