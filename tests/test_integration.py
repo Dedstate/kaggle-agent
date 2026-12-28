@@ -106,6 +106,19 @@ class Integration(unittest.TestCase):
         self.assertIn("skills/notebook", str(requests[0]["messages"]))
         return [r["messages"][-1]["content"] for r in requests[1:]]
 
+    def test_explicit_native_bash(self):
+        results = self.run_pi(
+            [
+                ("bash", {"command": "uname -s > native.txt"}),
+                ("bash", {"command": "cat native.txt"}),
+            ],
+            bash="native",
+        )
+        self.assertIn("Linux", str(results[1]))
+        self.assertEqual((self.state / "workspace/native.txt").read_text(), "Linux\n")
+        settings = json.loads((self.state / "agent/settings.json").read_text())
+        self.assertEqual(settings["shellPath"], "/bin/bash")
+
     def test_custom_limit(self):
         self.run_pi([], bash="off", inference={"context": 32768, "max_tokens": 1024})
         self.assertNotIn("bash", self.tools)

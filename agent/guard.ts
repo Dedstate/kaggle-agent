@@ -14,7 +14,7 @@ function checkPath(raw: string, write: boolean, search = false) {
   if (!raw || typeof raw !== "string" || raw.startsWith("@") || raw.startsWith("~") || raw.includes("\0"))
     throw Error("Use a workspace-relative path");
   // Bash sees the same directory at /workspace. Preserve Pi's absolute paths.
-  if (!readRoots.some(dir => raw === dir || raw.startsWith(dir + sep)))
+  if (process.env.KA_BASH !== "native" && !readRoots.some(dir => raw === dir || raw.startsWith(dir + sep)))
     raw = raw === "/workspace" ? "." : raw.replace(/^\/workspace\//, "./");
   const file = resolve(root, raw);
   if (search && file === root) return file;

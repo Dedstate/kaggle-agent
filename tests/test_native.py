@@ -23,6 +23,18 @@ class Native(unittest.TestCase):
         self.state = Path(temp.name)
         self.config = self.state / "agent"
 
+    def test_native_rejects_secrets(self):
+        from agent.launcher import launch
+
+        for opts in ({"state_dataset": "user/my-state"}, {"tavily_key": True}):
+            with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, "native"):
+                launch("chat", "test", output=self.state, bash="native", **opts)
+
+    def test_native_read_only(self):
+        _, _, env = configure(ROOT, self.state, 1, mode="read_only", bash="native")
+        self.assertNotIn("bash", env["KA_TOOLS"])
+        self.assertEqual(env["KA_BASH"], "disabled")
+
     def test_isolation_failure(self):
         with patch("agent.sandbox.subprocess.run", side_effect=PermissionError):
             _, _, env = configure(ROOT, self.state, 1)

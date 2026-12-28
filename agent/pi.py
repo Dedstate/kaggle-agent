@@ -57,6 +57,7 @@ def configure(
         "PI_OFFLINE": "1",
         "PI_SKIP_VERSION_CHECK": "1",
         "KA_MODE": mode,
+        "KA_BASH": {"/bin/bash": "native", "/bin/false": "disabled"}.get(shell, "isolated"),
         "KA_CONTEXT": str(profile.context),
         "KA_LIMIT": str(profile.max_tokens),
         "KA_PYTHON": sys.executable,

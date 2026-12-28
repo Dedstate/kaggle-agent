@@ -99,9 +99,7 @@ class Session:
                 print("Verified", models(inputs, speculative))
             config = configure(self.runtime, self.state, 1, **options)
             preflight(*config)
-            print(
-                "Pi bash", "isolated" if "bash" in config[2]["KA_TOOLS"].split(",") else "disabled"
-            )
+            print("Pi bash", config[2]["KA_BASH"])
             if options["web"]:
                 from .web import check
 
@@ -116,7 +114,8 @@ class Session:
         )
         config = configure(self.runtime, self.state, self.server.port, **options)
         preflight(*config)
-        options["bash"] = "required" if "bash" in config[2]["KA_TOOLS"].split(",") else "off"
+        if options["bash"] == "auto":
+            options["bash"] = "required" if config[2]["KA_BASH"] == "isolated" else "off"
         try:
             self.server.start()
             if action == "eval":
@@ -158,6 +157,8 @@ def launch(
     inputs=Path("/kaggle/input"),
     output=Path("/kaggle/working"),
 ):
+    if bash == "native" and (state_dataset is not None or tavily_key):
+        raise ValueError('BASH="native" requires STATE_DATASET=None and TAVILY_KEY=False')
     output.mkdir(parents=True, exist_ok=True)
     if action == "model":
         prepare_model(output / "model", speculative)

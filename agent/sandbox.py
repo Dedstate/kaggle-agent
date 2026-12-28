@@ -1,4 +1,4 @@
-"""Pi's shellPath runs real Bash in a new mount, PID and network namespace."""
+"""Pi's shellPath selects isolated Bash, explicit native Bash or no shell."""
 
 import shlex
 import subprocess
@@ -6,10 +6,12 @@ from pathlib import Path
 
 
 def shell_path(config, workspace, mode, bash, dependencies=None, node=None):
-    if bash not in ("auto", "required", "off"):
-        raise ValueError("BASH must be auto, required or off")
+    if bash not in ("auto", "required", "off", "native"):
+        raise ValueError("BASH must be auto, required, off or native")
     if mode == "read_only" or bash == "off":
         return "/bin/false"
+    if bash == "native":
+        return "/bin/bash"
     args = [
         "/usr/bin/bwrap",
         "--unshare-all",
