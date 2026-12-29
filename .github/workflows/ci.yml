@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          # The comparison notebook reads the pinned pre-optimization commit.
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -34,10 +36,13 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
           python scripts/release.py releases/Kaggle_Launcher.ipynb
+          python scripts/build_control.py releases/Kaggle_Control.ipynb
       - uses: actions/upload-artifact@v7
         with:
           name: Kaggle_Launcher
-          path: releases/Kaggle_Launcher.ipynb
+          path: |
+            releases/Kaggle_Launcher.ipynb
+            releases/Kaggle_Control.ipynb
           if-no-files-found: error
           retention-days: 7
 
@@ -51,8 +56,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: Kaggle_Launcher
-      - name: Attach the checked notebook to the published release
+      - name: Attach both notebooks to the published release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" Kaggle_Launcher.ipynb --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" Kaggle_Launcher.ipynb Kaggle_Control.ipynb --repo "$GITHUB_REPOSITORY"
