@@ -2,8 +2,13 @@
 
 import json
 import os
+import signal
 import subprocess
+import time
+from concurrent.futures import CancelledError
+from contextlib import suppress
 from pathlib import Path
+from threading import Event
 
 from .inference import ALIAS, CONTEXT, MAX_TOKENS, REASONING
 from .stores import ROOT, node_bin, write_json
@@ -68,7 +73,9 @@ def configure(runtime: Path, state: Path, port: int) -> tuple[list[str], Path, d
     return args, workspace, env
 
 
-def preflight(args: list[str], cwd: Path, env: dict[str, str]) -> None:
+def preflight(
+    args: list[str], cwd: Path, env: dict[str, str], *, cancel: Event | None = None
+) -> None:
     # Verify the installed CLI and its version without starting a second Node process.
     cli = Path(args[0])
     package = cli.parents[1] / "@earendil-works/pi-coding-agent"
@@ -79,17 +86,34 @@ def preflight(args: list[str], cwd: Path, env: dict[str, str]) -> None:
     if version != PI_VERSION:
         raise RuntimeError(f"Expected Pi {PI_VERSION}, found {version}")
     # Ask Pi for its resolved configuration without invoking the model.
-    proc = subprocess.run(
+    with subprocess.Popen(
         args + ["--mode", "rpc", "--no-session"],
         env=env,
         cwd=cwd,
-        input='{"type":"get_state"}\n',
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=RPC_TIMEOUT,
-        check=False,
-    )
-    records = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+        start_new_session=True,
+    ) as proc:
+        try:
+            request = '{"type":"get_state"}\n'
+            deadline = time.monotonic() + RPC_TIMEOUT
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
+                try:
+                    stdout, stderr = proc.communicate(request, timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    request = None
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(proc.args, RPC_TIMEOUT) from exc
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    records = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
     state = next(
         (r["data"] for r in records if r.get("command") == "get_state" and r.get("success")), {}
     )
@@ -101,6 +125,6 @@ def preflight(args: list[str], cwd: Path, env: dict[str, str]) -> None:
         or state.get("thinkingLevel") != REASONING
         or not state.get("autoCompactionEnabled")
         or any(r.get("type") == "extension_error" for r in records)
-        or "Failed to load" in proc.stderr
+        or "Failed to load" in stderr
     ):
-        raise RuntimeError(f"Pi startup failed: {proc.stderr[-1000:]} {proc.stdout[-1500:]}")
+        raise RuntimeError(f"Pi startup failed: {stderr[-1000:]} {stdout[-1500:]}")

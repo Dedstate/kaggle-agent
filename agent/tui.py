@@ -23,6 +23,7 @@ from IPython import get_ipython
 from IPython.display import HTML, display
 
 from .inference import CONTEXT
+from .profiling import PROMPT, ChatClock
 
 DEFAULT_COLS = 100
 DEFAULT_ROWS = 30
@@ -92,6 +93,7 @@ class KaggleCommTerminalV3:
     KILL_TIMEOUT = 5
 
     def __init__(self, base_cmd: list[str], cwd: Path, extra_env: dict[str, str]) -> None:
+        self.clock: ChatClock | None = None
         self.sessions = Path(extra_env["PI_CODING_AGENT_DIR"]).parent / "sessions"
         self._lifecycle = threading.RLock()
         self._event_reader = None
@@ -229,6 +231,8 @@ class KaggleCommTerminalV3:
             old, self._comm = self._comm, None
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 old.close()
+        if self.clock:
+            self.clock.times.setdefault("comm_open_at", self.clock.elapsed())
         self._comm = comm
         self._use_binary = False
         comm.on_msg(lambda msg: self._on_comm_msg(msg) if self._comm is comm else None)
@@ -257,6 +261,8 @@ class KaggleCommTerminalV3:
         if channel is None:
             self._comm_send({"t": "chat", "kind": "exit"})
             return
+        if kind == "prompt" and self.clock:
+            self.clock.submitted()
         request = json.dumps({"kind": kind, "text": text, "id": request_id}, ensure_ascii=False)
         try:
             channel.sendall((request + "\n").encode())
@@ -399,11 +405,16 @@ class KaggleCommTerminalV3:
                     if stopped.is_set():
                         return
                     event = json.loads(line)
+                    benchmark = self.clock and self.clock.observe(event)
                     self._comm_send({"t": "chat", **event}, stopped=stopped)
+                    if benchmark and not stopped.is_set():
+                        self._send_chat_request("prompt", PROMPT, 0)
         except (OSError, ValueError):
             # The child may stop in the middle of a frame.
             pass
         finally:
+            if self.clock:
+                self.clock.observe({"kind": "disconnect" if stopped.is_set() else "exit"})
             if not stopped.is_set():
                 self._comm_send({"t": "chat", "kind": "exit"}, stopped=stopped)
 

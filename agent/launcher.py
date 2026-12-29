@@ -3,15 +3,26 @@
 import shutil
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Event
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 from .inference import CONTEXT, KV_TYPE, REASONING
 from .pi import PI_VERSION, configure, preflight
-from .server import Server, require_t4, server_env
+from .profiling import ChatClock, MemoryMonitor
+from .server import Server, free_port, require_t4, server_env
 from .state import open_workspace, snapshot
-from .stores import find_stores, models, prepare_model, prepare_runtime, unpack_runtime
+from .stores import (
+    WEIGHT_CHECKS,
+    Runtime,
+    find_stores,
+    models,
+    prepare_model,
+    prepare_runtime,
+    unpack_runtime,
+)
 from .timings import inference_times, measure
 
 if TYPE_CHECKING:
@@ -21,8 +32,12 @@ VERSION_TIMEOUT = 30
 
 
 class Session:
-    def __init__(self, work: Path, output: Path, state: Path) -> None:
-        self.times = {}
+    def __init__(
+        self, work: Path, output: Path, state: Path, clock: ChatClock | None = None
+    ) -> None:
+        self.clock = clock or ChatClock(perf_counter())
+        self.times = self.clock.times
+        self.monitor: MemoryMonitor | None = None
         self._archive: Path | None = None
         self.work = work
         self.output = output
@@ -31,9 +46,14 @@ class Session:
         self.term: KaggleCommTerminalV3 | None = None
 
     def timings(self) -> dict:
-        return {**self.times, **inference_times(self.output / "llama.log")}
+        return {
+            **self.times,
+            **inference_times(self.output / "llama.log"),
+            **(self.monitor.stats if self.monitor else {}),
+        }
 
     def stop(self) -> None:
+        self.clock.done.set()
         try:
             if self.term is not None:
                 self.term.close()
@@ -42,6 +62,8 @@ class Session:
             if self.server is not None:
                 self.server.stop()
                 self.server = None
+            if self.monitor and self.monitor.ident is not None:
+                self.monitor.join()
 
     def finish(self) -> Path:
         self.stop()
@@ -59,22 +81,13 @@ class Session:
         return self._archive
 
 
-def _prepare(
-    inputs: Path, work: Path, times: dict, *, doctor: bool = False
-) -> tuple[Path, dict[str, Path]]:
-    runtime, model = find_stores(inputs, optional_model=doctor)
-    # Only read the immutable inputs in parallel. No process may use unverified weights.
-    with measure(times, "stores_wall"), ThreadPoolExecutor(max_workers=1) as pool:
-        check = pool.submit(models, model, times) if model else None
-        with measure(times, "runtime_unpack"):
-            binary = unpack_runtime(runtime, work / "runtime")
-        paths = check.result() if check else {}
-    return binary, paths
-
-
 def _doctor(inputs: Path, work: Path) -> None:
     times = {}
-    binary, paths = _prepare(inputs, work, times, doctor=True)
+    runtime, model = find_stores(inputs, optional_model=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        unpack = pool.submit(unpack_runtime, runtime, work / "runtime")
+        paths = models(model, times) if model else {}
+        binary = unpack.result()
     subprocess.run(
         [binary, "--version"], env=server_env(binary), timeout=VERSION_TIMEOUT, check=True
     )
@@ -86,23 +99,99 @@ def _doctor(inputs: Path, work: Path) -> None:
 
 
 def _start_chat(
-    session: Session, inputs: Path, archive: str | Path | None, project: str | Path | None
+    session: Session,
+    inputs: Path,
+    archive: str | Path | None,
+    project: str | Path | None,
+    weight_check: str,
+    load_mode: str,
+    warmup: bool,
+    benchmark: str | None,
 ) -> None:
     from .tui import KaggleCommTerminalV3
 
-    binary, paths = _prepare(inputs, session.work, session.times)
-    open_workspace(
-        session.state, Path(archive) if archive else None, Path(project) if project else None
-    )
-    session.server = Server(binary, paths, session.output / "llama.log")
-    config = configure(session.work / "runtime", session.state, session.server.port)
-    with measure(session.times, "pi_preflight"):
-        preflight(*config)
-    with measure(session.times, "server_ready"):
-        session.server.start()
-    print(session.timings())
-    session.term = KaggleCommTerminalV3(*config)
+    times = session.times
+    cancel = Event()
+    port = free_port()
+    with measure(times, "discovery"):
+        root, model = find_stores(inputs)
+        runtime = Runtime(root, session.work / "runtime", times, cancel)
+    if benchmark:
+        if project or archive or session.state.exists():
+            raise ValueError("Benchmark needs a fresh workspace without PROJECT or RESTORE")
+        session.monitor = MemoryMonitor(session)
+        session.monitor.start()
+
+    def timed(name, fn, *args):
+        with measure(times, name):
+            return fn(*args)
+
+    def start_server():
+        binary, paths = server_files.result(), weights.result()
+        if cancel.is_set():
+            return
+        session.server = Server(
+            binary,
+            paths,
+            session.output / "llama.log",
+            port=port,
+            load_mode=load_mode,
+            warmup=warmup,
+            trace=bool(benchmark),
+        )
+        times["server_start_at"] = session.clock.elapsed()
+        with measure(times, "server_ready"):
+            session.server.start(cancel=cancel)
+        times["server_ready_at"] = session.clock.elapsed()
+
+    def prepare_pi():
+        agent_files.result()
+        workspace.result()
+        if cancel.is_set():
+            return
+        config = configure(runtime.dest, session.state, port)
+        with measure(times, "pi_preflight"):
+            preflight(*config, cancel=cancel)
+        return config
+
+    # Submit prerequisites first. No worker waits for the UI or the kernel thread.
+    start = perf_counter()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        try:
+            server_files = pool.submit(timed, "server_unpack", runtime.unpack_server)
+            weights = pool.submit(models, model, times, check=weight_check, cancel=cancel)
+            agent_files = pool.submit(timed, "agent_unpack", runtime.unpack_agent)
+            workspace = pool.submit(
+                timed,
+                "workspace",
+                open_workspace,
+                session.state,
+                Path(archive) if archive else None,
+                Path(project) if project else None,
+            )
+            server = pool.submit(start_server)
+            pi = pool.submit(prepare_pi)
+            unpack = {server_files, agent_files}
+            stores = unpack | {weights}
+            for job in as_completed(stores | {workspace, server, pi}):
+                job.result()
+                for pending, key in ((unpack, "runtime_unpack"), (stores, "stores_wall")):
+                    if job in pending:
+                        pending.remove(job)
+                        if not pending:
+                            times[key] = round(perf_counter() - start, 4)
+        except BaseException:
+            # Signal before joining. Only tear down the runtime after all workers exit.
+            cancel.set()
+            raise
+
+    # A server that became ready before a long project import could have exited since.
+    session.server.ensure_running()
+    session.term = KaggleCommTerminalV3(*pi.result())
+    session.term.clock = session.clock
     session.term.show()
+    times["widget_sent_at"] = session.clock.elapsed()
+    print(session.timings())
 
 
 def launch(
@@ -110,9 +199,15 @@ def launch(
     *,
     archive: str | Path | None = None,
     project: str | Path | None = None,
+    weight_check: str = "full",
+    load_mode: str = "auto",
+    warmup: bool = True,
+    benchmark: str | None = None,
+    cell_start: float | None = None,
     inputs: Path = Path("/kaggle/input"),
     output: Path = Path("/kaggle/working"),
 ) -> Session | None:
+    clock = ChatClock(cell_start if cell_start is not None else perf_counter(), benchmark)
     if (archive or project) and action != "chat":
         raise ValueError("PROJECT and RESTORE require chat")
     if archive and project:
@@ -129,7 +224,13 @@ def launch(
     if action not in ("chat", "doctor"):
         raise ValueError(action)
     if action == "chat":
-        require_t4()
+        if weight_check not in WEIGHT_CHECKS or benchmark not in (None, "cold", "repeat"):
+            raise ValueError("Unknown WEIGHT_CHECK or BENCHMARK")
+        if load_mode not in ("auto", "mmap", "none") or type(warmup) is not bool:
+            raise ValueError("Unknown LOAD_MODE or WARMUP")
+        clock.times.update(load_mode=load_mode, warmup=warmup, cache_label=benchmark)
+        with measure(clock.times, "gpu_check"):
+            require_t4()
     print(f"Muse Glimmer INT4 + DFlash-2 · {CONTEXT} · {REASONING} · KV {KV_TYPE}")
     if action == "doctor":
         with tempfile.TemporaryDirectory(prefix="ka-") as workdir:
@@ -138,12 +239,14 @@ def launch(
 
     work = Path(tempfile.mkdtemp(prefix="ka-"))
     # Pi needs a stable working directory across sessions and ZIP restores.
-    session = Session(work, output, work.parent / "kaggle-agent-oppi")
+    session = Session(work, output, work.parent / "kaggle-agent-oppi", clock)
     try:
-        _start_chat(session, inputs, archive, project)
+        _start_chat(session, inputs, archive, project, weight_check, load_mode, warmup, benchmark)
     except BaseException:
         # Interrupting a Kaggle cell must also stop the child processes.
-        session.stop()
-        shutil.rmtree(work)
+        try:
+            session.stop()
+        finally:
+            shutil.rmtree(work)
         raise
     return session

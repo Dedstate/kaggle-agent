@@ -9,9 +9,10 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from http.client import IncompleteRead
 from pathlib import Path
+from threading import Event
 from urllib.request import Request, urlopen
 
 from .gguf import validate
@@ -156,7 +157,20 @@ def _manifest(root: Path, name: str) -> Path:
     return matches[0]
 
 
-def models(root: Path, times: dict | None = None) -> dict[str, Path]:
+WEIGHT_CHECKS = ("full", "parallel", "trusted")
+
+
+def _check_cancelled(cancel: Event) -> None:
+    if cancel.is_set():
+        raise CancelledError()
+
+
+def models(
+    root: Path, times: dict | None = None, *, check: str = "full", cancel: Event | None = None
+) -> dict[str, Path]:
+    if check not in WEIGHT_CHECKS:
+        raise ValueError(f"Unknown weight check: {check}")
+    cancel = cancel or Event()
     manifest = _manifest(root, MODEL_MANIFEST)
     specs = json.loads(manifest.read_text())
     if "draft" not in specs:
@@ -166,15 +180,53 @@ def models(root: Path, times: dict | None = None) -> dict[str, Path]:
         if spec != specs.get(role):
             raise ValueError(f"Unexpected {role} revision or digest")
         file = manifest.parent / spec["filename"]
-        if file.stat().st_size != spec["size"]:
+        if file.is_symlink() or not file.is_file() or file.stat().st_size != spec["size"]:
             raise ValueError(f"Wrong size: {file.name}")
         paths[role] = file
 
     times = times if times is not None else {}
-    with measure(times, "weights_sha256"):
-        for role, file in paths.items():
-            if sha(file) != WEIGHTS[role]["sha256"]:
+
+    # Stop the sibling hash on failure without masking the original exception
+    # with a CancelledError from an unrelated startup worker.
+    failed = Event()
+
+    def verify(role: str) -> None:
+        file = paths[role]
+        with measure(times, role + "_sha256"), file.open("rb") as stream:
+            digest = hashlib.sha256()
+            buf = memoryview(bytearray(COPY_BUFFER))
+            while True:
+                _check_cancelled(cancel)
+                size = stream.readinto(buf)
+                if not size:
+                    break
+                digest.update(buf[:size])
+            if digest.hexdigest() != WEIGHTS[role]["sha256"]:
                 raise ValueError(f"Corrupt {file.name}")
+
+    times["weight_check"] = check
+    if check == "trusted":
+        print(
+            f"TRUSTED {manifest}: skipping weight SHA-256. Size and GGUF metadata "
+            "do not verify integrity.",
+            flush=True,
+        )
+        times["weights_sha256"] = None
+    else:
+        with measure(times, "weights_sha256"):
+            if check == "parallel":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    jobs = [pool.submit(verify, role) for role in paths]
+                    try:
+                        for job in as_completed(jobs):
+                            job.result()
+                    except BaseException:
+                        failed.set()
+                        raise
+            else:
+                for role in paths:
+                    verify(role)
+    _check_cancelled(cancel)
     with measure(times, "gguf_metadata"):
         validate(paths)
     return paths
@@ -188,19 +240,13 @@ def node_env(root: Path) -> dict[str, str]:
     return dict(os.environ, PATH=f"{node_bin(root)}:{os.defpath}:/usr/local/bin")
 
 
-# Keep terminal dependencies out of Oppi's exact Pi dependency tree.
-PACKAGES = (Path("."), Path("agent/ui"))
-
-
 def locks() -> dict[str, str]:
-    return {str(p): sha(ROOT / p / "package-lock.json") for p in PACKAGES}
+    return {".": sha(ROOT / "package-lock.json")}
 
 
-def _install_package(work: Path, package: Path, env: dict[str, str]) -> None:
-    folder = work / package
-    folder.mkdir(parents=True, exist_ok=True)
+def _install_package(folder: Path, env: dict[str, str]) -> None:
     for name in ("package.json", "package-lock.json"):
-        shutil.copy(ROOT / package / name, folder)
+        shutil.copy(ROOT / name, folder)
     subprocess.run(
         ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
         cwd=folder,
@@ -210,17 +256,26 @@ def _install_package(work: Path, package: Path, env: dict[str, str]) -> None:
     )
 
 
+def _runtime_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    # The pinned production CLI executes JavaScript and transpiles extensions without
+    # type checking. Keep executable sources, package metadata, docs and licenses.
+    if member.isfile() and member.name.endswith((".d.ts", ".d.mts", ".d.cts", ".map")):
+        return None
+    return member
+
+
 def _pack_dependencies(out: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with tarfile.open(out / NODE_FILE) as tf:
             tf.extractall(work, filter="data")
         env = dict(node_env(work), npm_config_cache=str(work / "cache"))
-        with tarfile.open(out / "pi.part", "w:gz", compresslevel=2) as tf:
-            for package in PACKAGES:
-                _install_package(work, package, env)
-                modules = package / "node_modules"
-                tf.add(work / modules, arcname=str(modules))
+        # widget.js bundles xterm and its addon at developer build time.
+        _install_package(work, env)
+        with tarfile.open(
+            out / "pi.part", "w:gz", compresslevel=2, format=tarfile.GNU_FORMAT
+        ) as tf:
+            tf.add(work / "node_modules", arcname="node_modules", filter=_runtime_member)
         (out / "pi.part").replace(out / "pi.tgz")
 
 
@@ -244,38 +299,83 @@ def prepare_runtime(out: Path) -> None:
     )
 
 
-def unpack_runtime(root: Path, dest: Path) -> Path:
-    manifest = _manifest(root, RUNTIME_MANIFEST)
-    info = json.loads(manifest.read_text())
-    if info["locks"] != locks():
-        raise ValueError("Runtime lock changed. Rebuild Runtime Store.")
-    dest.mkdir(parents=True, exist_ok=False)
+class Runtime:
+    """The pinned server archives and Pi can be unpacked independently."""
 
-    def extract(name: str, digest: str) -> None:
-        # Keep verified bytes until extraction to avoid a second pass over Kaggle Input.
-        archive = manifest.parent / name
+    def __init__(self, root: Path, dest: Path, times: dict, cancel: Event):
+        manifest = _manifest(root, RUNTIME_MANIFEST)
+        info = json.loads(manifest.read_text())
+        expected = locks()
+        legacy = {**expected, "agent/ui": sha(ROOT / "agent/ui/package-lock.json")}
+        if info["locks"] not in (expected, legacy):
+            raise ValueError("Runtime lock changed. Rebuild Runtime Store.")
+        self.digests = {**ARCHIVES, "pi.tgz": info["files"]["pi.tgz"]}
+        self.source, self.dest = manifest.parent, dest
+        self.times, self.cancel = times, cancel
+        dest.mkdir(parents=True, exist_ok=False)
+
+    def extract(self, name: str, phase: str, dest: Path) -> None:
+        _check_cancelled(self.cancel)
+        archive = self.source / name
         if archive.stat().st_size > 640 << 20:
             raise ValueError(f"Unexpected Runtime archive size: {name}")
-        data = archive.read_bytes()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"Runtime digest mismatch: {name}")
-        with tarfile.open(fileobj=io.BytesIO(data), copybufsize=1 << 20) as tf:
+        with measure(self.times, phase + "_read_verify"):
+            data = archive.read_bytes()
+            if hashlib.sha256(data).hexdigest() != self.digests[name]:
+                raise ValueError(f"Runtime digest mismatch: {name}")
+        _check_cancelled(self.cancel)
+        with (
+            measure(self.times, phase + "_extract"),
+            tarfile.open(fileobj=io.BytesIO(data), copybufsize=1 << 20) as tf,
+        ):
             if name == NODE_FILE:
-                # node is near the start of the xz stream. npm is only used during preparation.
                 for member in tf:
                     if member.name == f"node-{NODE}-linux-x64/bin/node" and member.isfile():
                         tf.extract(member, dest, filter="data")
                         return
                 raise ValueError("Missing Node binary")
-            tf.extractall(dest, filter="data")
 
-    # The pinned archives have disjoint roots. Extract the user-built archive separately.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = [pool.submit(extract, name, ARCHIVES[name]) for name in reversed(ARCHIVES)]
-        for job in jobs:
-            job.result()
-    extract("pi.tgz", info["files"]["pi.tgz"])
-    binary = dest / f"llama-{BUILD}" / "llama-server"
-    if not binary.is_file():
-        raise ValueError("Missing llama-server")
+            def members():
+                for member in tf:
+                    _check_cancelled(self.cancel)
+                    if name != "pi.tgz" or (
+                        member.name.split("/")[0] == "node_modules" and _runtime_member(member)
+                    ):
+                        yield member
+
+            tf.extractall(dest, members=members(), filter="data")
+
+    def unpack_agent(self) -> None:
+        self.extract(NODE_FILE, "node", self.dest)
+        # Keep the user archive isolated from the pinned binaries, including link targets.
+        with tempfile.TemporaryDirectory(dir=self.dest) as tmp:
+            self.extract("pi.tgz", "pi", Path(tmp))
+            modules = Path(tmp) / "node_modules"
+            if modules.is_symlink() or not modules.is_dir():
+                raise ValueError("Missing Pi dependencies")
+            modules.rename(self.dest / "node_modules")
+
+    def unpack_server(self) -> Path:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [
+                pool.submit(
+                    self.extract, name, "cuda" if name.startswith("cudart") else "llama", self.dest
+                )
+                for name in reversed(ARCHIVES)
+                if name != NODE_FILE
+            ]
+            for job in as_completed(jobs):
+                job.result()
+        binary = self.dest / f"llama-{BUILD}" / "llama-server"
+        if not binary.is_file():
+            raise ValueError("Missing llama-server")
+        return binary
+
+
+def unpack_runtime(root: Path, dest: Path) -> Path:
+    runtime = Runtime(root, dest, {}, Event())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        agent = pool.submit(runtime.unpack_agent)
+        binary = runtime.unpack_server()
+        agent.result()
     return binary

@@ -252,7 +252,7 @@ class Checks(Temp):
             patch("agent.launcher.require_t4"),
             patch("agent.launcher.tempfile.mkdtemp", return_value=str(work)),
             patch("agent.launcher.find_stores", return_value=(self.root, self.root)),
-            patch("agent.launcher.unpack_runtime"),
+            patch("agent.launcher.Runtime"),
             patch("agent.launcher.models"),
             patch("agent.launcher.preflight"),
             patch("agent.launcher.Server") as server_cls,

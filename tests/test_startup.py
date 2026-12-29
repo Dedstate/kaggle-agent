@@ -68,7 +68,9 @@ class Startup(unittest.TestCase):
         file = root / "workspace/example"
         with (
             patch("agent.launcher.require_t4"),
-            patch("agent.launcher._prepare", return_value=(Path("bin"), {})),
+            patch("agent.launcher.find_stores", return_value=(self.root, self.root)),
+            patch("agent.launcher.Runtime"),
+            patch("agent.launcher.models"),
             patch("agent.launcher.Server"),
             patch("agent.tui.KaggleCommTerminalV3"),
             patch("agent.launcher.preflight", side_effect=[KeyboardInterrupt, None]),
@@ -116,7 +118,10 @@ class Startup(unittest.TestCase):
         with patch.object(stores, "WEIGHTS", specs), patch.object(stores, "validate") as check:
             times = {}
             stores.models(self.root, times)
-            self.assertEqual(set(times), {"weights_sha256", "gguf_metadata"})
+            self.assertEqual(times["weight_check"], "full")
+            self.assertTrue(
+                {"weights_sha256", "gguf_metadata", "model_sha256", "draft_sha256"} <= times.keys()
+            )
             (self.root / "draft").write_bytes(b"GGUFfail")
             with self.assertRaisesRegex(ValueError, "Corrupt draft"):
                 stores.models(self.root)
@@ -131,7 +136,8 @@ class Startup(unittest.TestCase):
             "1.02.000.000 I srv load_model: prompt sharing between slots is disabled: single slot\n"
         )
         self.assertEqual(
-            inference_times(log), dict(model_load=1.75, dflash_init=0.75, first_prefill=None)
+            inference_times(log),
+            dict(model_load=1.75, dflash_init=0.75, dflash_to_slots=0.5, first_prefill=None),
         )
         with log.open("a") as out:
             out.write(

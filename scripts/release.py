@@ -24,24 +24,27 @@ BUNDLE_PATTERNS = (
 )
 
 
-def _bundle() -> bytes:
+def _bundle(root: Path) -> bytes:
     payload = io.BytesIO()
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as z:
         for pattern in BUNDLE_PATTERNS:
-            for p in sorted(ROOT.glob(pattern)):
+            for p in sorted(root.glob(pattern)):
                 z.writestr(
-                    zipfile.ZipInfo(p.relative_to(ROOT).as_posix()),
+                    zipfile.ZipInfo(p.relative_to(root).as_posix()),
                     p.read_bytes(),
                     zipfile.ZIP_DEFLATED,
                 )
     return payload.getvalue()
 
 
-def build(dest: Path) -> None:
-    nb = json.loads((ROOT / "notebooks/Kaggle_Launcher.ipynb").read_text())
-    data = _bundle()
+def build(dest: Path, *, root: Path = ROOT, revision: str | None = None) -> None:
+    nb = json.loads((root / "notebooks/Kaggle_Launcher.ipynb").read_text())
+    data = _bundle(root)
     digest = hashlib.sha256(data).hexdigest()
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    revision = (
+        revision
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    )
     config, bootstrap = nb["cells"][1:3]
     config["source"][0] = 'REF = "embedded"  # Keep this setting for offline use.\n'
     bootstrap["metadata"]["jupyter"] = {"source_hidden": True}

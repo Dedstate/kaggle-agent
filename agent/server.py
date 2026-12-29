@@ -6,7 +6,9 @@ import socket
 import subprocess
 import time
 from collections.abc import Mapping
+from concurrent.futures import CancelledError
 from pathlib import Path
+from threading import Event
 from urllib.request import ProxyHandler, build_opener
 
 from .inference import ALIAS, CONTEXT, KV_TYPE, MAX_TOKENS, REASONING
@@ -15,7 +17,7 @@ LOCAL = build_opener(ProxyHandler({}))
 API_TIMEOUT = 5
 GPU_QUERY_TIMEOUT = 10
 STARTUP_TIMEOUT = 420
-POLL_INTERVAL = 0.5
+POLL_INTERVAL = 0.2
 SHUTDOWN_TIMEOUT = 12
 LOG_TAIL_CHARS = 2500
 
@@ -25,10 +27,23 @@ def api(port: int, path: str) -> dict:
         return json.load(response)
 
 
-def command(binary: str | Path, paths: Mapping[str, Path | str], port: int) -> list[str]:
+def command(
+    binary: str | Path,
+    paths: Mapping[str, Path | str],
+    port: int,
+    *,
+    load_mode: str = "auto",
+    warmup: bool = True,
+    trace: bool = False,
+) -> list[str]:
+    if load_mode not in ("auto", "mmap", "none") or type(warmup) is not bool:
+        raise ValueError("Expected load_mode auto/mmap/none and boolean warmup")
     return [
         str(binary),
         "--model", str(paths["model"]),
+        "--load-mode", load_mode,
+        *([] if warmup else ["--no-warmup"]),
+        *(["--verbosity", "4"] if trace else []),
         "--alias", ALIAS,
         "--host", "127.0.0.1",
         "--port", str(port),
@@ -79,13 +94,30 @@ def require_t4() -> None:
         raise RuntimeError(f"Select 2 × T4 in Kaggle. Found {names}")
 
 
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 class Server:
-    def __init__(self, binary: Path, paths: Mapping[str, Path | str], log: Path) -> None:
+    def __init__(
+        self,
+        binary: Path,
+        paths: Mapping[str, Path | str],
+        log: Path,
+        *,
+        port: int | None = None,
+        load_mode: str = "auto",
+        warmup: bool = True,
+        trace: bool = False,
+    ) -> None:
         self.binary, self.paths, self.log = binary, paths, log
         self.proc: subprocess.Popen | None = None
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.port = port or free_port()
+        self.argv = command(
+            binary, paths, self.port, load_mode=load_mode, warmup=warmup, trace=trace
+        )
 
     def _ready(self) -> bool:
         try:
@@ -99,13 +131,13 @@ class Server:
             raise RuntimeError("Unexpected server model")
         return True
 
-    def start(self, timeout: float = STARTUP_TIMEOUT) -> None:
+    def start(self, timeout: float = STARTUP_TIMEOUT, *, cancel: Event | None = None) -> None:
         if self.proc is not None:
             raise RuntimeError("Already started")
         env = server_env(self.binary)
         with self.log.open("wb") as f:
             self.proc = subprocess.Popen(
-                command(self.binary, self.paths, self.port),
+                self.argv,
                 env=env,
                 stdout=f,
                 stderr=subprocess.STDOUT,
@@ -116,12 +148,19 @@ class Server:
             while self.proc.poll() is None and time.monotonic() < deadline:
                 if self._ready():
                     return
-                time.sleep(POLL_INTERVAL)
+                if cancel is None:
+                    time.sleep(POLL_INTERVAL)
+                elif cancel.wait(POLL_INTERVAL):
+                    raise CancelledError()
             tail = self.log.read_text(errors="replace")[-LOG_TAIL_CHARS:]
             raise RuntimeError(f"llama-server startup failed\n{tail}")
         except BaseException:
             self.stop()
             raise
+
+    def ensure_running(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            raise RuntimeError(f"llama-server exited during startup. Check {self.log}")
 
     def stop(self) -> None:
         if self.proc is None:
