@@ -13,6 +13,46 @@ The target is a 256K context window on two Kaggle T4s. The CPU and browser check
 | Chromium · simulated Jupyter transport and model responses | The widget exchanged binary frames and acknowledgments, displayed file writes, reopened history, and interrupted a response. |
 | Kaggle · 2 × T4 · 256K · F16 KV cache | Generation quality, VRAM use, and throughput have yet to be measured with this profile. |
 
+## 2.1.0 startup measurements
+
+The median time to unpack a real Runtime v3 and hash two sparse files fell from **30.830 s to 14.778 s** on this CPU host. This measures part of startup. Kaggle Input throughput, actual GGUF metadata parsing and GPU inference are outside the comparison.
+
+| Phase, seconds | [Before](https://github.com/Dedstate/kaggle-agent/commit/2bcdec386f6afb0acfc3d7851c06ab207a7892f3) | 2.1.0 |
+| --- | ---: | ---: |
+| Embedded bootstrap, including Python imports | 0.053 | 0.053 |
+| Verified Runtime extraction alone | 12.493 | 8.813 |
+| Pi configuration and preflight alone | 0.748 | 0.362 |
+| Runtime extraction during paired benchmark | 13.214 | 10.059 |
+| SHA-256 during paired benchmark | 16.127 | 14.777 |
+| Paired wall time, excluding Pi | 30.830 | 14.778 |
+
+All values are medians of three runs. The Linux host used an AMD EPYC 9V45, a two-CPU quota, 8 GiB RAM, Python 3.12.14 and the pinned Node 22.22.2. Each run used a fresh extraction directory. The OS page cache was left alone. Bootstrap used fresh Python processes and the embedded notebook cell, without a GitHub transfer. The built widget increases the notebook size. Its dependencies no longer have to be assembled at display time.
+
+The paired test alternated revisions. Each run hashed fresh, zero-filled sparse files of 15,686,273,440 and 1,883,980,192 bytes. Both digests matched across all six runs. Total times were 34.571, 25.848, 30.830 s before and 15.858, 14.778, 13.489 s after. Sparse reads avoid physical weight transfers. The timings cannot predict the savings on Kaggle. Phases overlap and their medians do not add up to the median wall time.
+
+To reproduce, set `RUNTIME` to an absolute path containing the prepared store. Use a sparse-capable local filesystem and the same store for both revisions.
+
+```sh
+git worktree add --detach ../ka-before 2bcdec3
+for run in 1 2 3; do
+  PYTHONPATH=../ka-before python scripts/bench_start.py "$RUNTIME" --serial
+  PYTHONPATH=. python scripts/bench_start.py "$RUNTIME"
+done
+```
+
+The Launcher discovers both manifests in one traversal. It hashes each complete GGUF at every start while unpacking the runtime. Two workers verify and extract the pinned archives from their in-memory bytes, holding up to about 801 MiB of compressed data together. The Node archive only needs its executable. The separate Pi archive retains the safe extraction filter. Preflight checks the installed package version and executable path, then launches Pi once for the RPC check. The original Oppi sources, both store formats, lockfiles and model flags are unchanged.
+
+### Measuring a real Kaggle session
+
+Record the printed `code_load` and stage timings. After the first complete answer, run `session.timings()` in a new cell before finishing. Values are seconds except `prefill_tokens`. No synthetic generation runs at startup.
+
+- `runtime_unpack` covers archive checks and extraction. `weights_sha256` covers both files. `gguf_metadata` is separate. `stores_wall` measures the overlapping work.
+- `pi_preflight` covers the configuration check. `server_ready` ends once health and model identity pass.
+- [b13735 log markers](https://github.com/ggml-org/llama.cpp/blob/b13735/tools/server/server-context.cpp) delimit `model_load` from target load to draft load. `dflash_init` starts at draft load and ends at the slot prompt-sharing decision after speculative setup. It requires the `draft-dflash2` implementation marker and includes draft loading and slot setup.
+- `first_prefill` uses the first reported `prompt eval time` from llama.cpp. Missing boundaries stay `None`. Check the raw log for DFlash activation and draft acceptance. These timings alone cannot establish that the draft model was used successfully.
+
+CPU checks passed with 32 tests and no skips. The standalone notebook ran `doctor` with the real Runtime v3 and no model attached. Chromium 156 ran the actual Pi PTY with scripted model responses and simulated Jupyter Comm. The extended checks cover reasoning, Markdown block identity, edit diffs, history, split and mobile views, prompt acknowledgments, disconnects, cleanup and cancellation.
+
 ## Pinned configuration
 
 | Component | Setting | Reference |

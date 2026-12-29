@@ -89,8 +89,17 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         assert term.get_stats()["binary_buffers"] and term.get_stats()["tx_acks"]
         ui(".snippet button").click()
         assert ui("#toast").inner_text() == "Скопировано"
-        ui("summary").click()
-        assert ui("details pre").is_visible()
+        ui(".reasoning summary").click()
+        assert "plan step 0" in ui(".reasoning pre").inner_text()
+        ui(".reasoning summary").click()
+        ui(".tool summary").click()
+        assert "answer.py" in ui(".tool .arguments").inner_text()
+        assert "Wrote answer.py" in ui(".tool .result").inner_text()
+        assert ui("#context b").inner_text().endswith(" / 256K")
+        ui("#split").click()
+        assert ui("#stage").is_visible() and ui("#composer").is_visible()
+        assert ui("main").bounding_box()["width"] < ui("#body").bounding_box()["width"]
+        ui("#split").click()
         ui("#terminal").click()
         assert ui("#stage").is_visible()
         ui("#terminal").click()
@@ -104,9 +113,11 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         ui("#search").fill("Тест поиска")
         assert not ui(".session").count()
         ui("#search").fill("сколько")
-        ui(".session").click()
+        ui("#search").press("ArrowDown")
+        page.keyboard.press("Enter")
         until(connected)
         assert field.input_value() == "Черновик"
+        assert "answer.py" in ui(".tool summary").inner_text()
         assert ui(".snippet pre").inner_text() == "print(346)"
         ui("#expand").click()
         page.set_viewport_size({"width": 390, "height": 844})
@@ -152,6 +163,107 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         s.pause.set()
         pump(0.5)
         assert term.get_stats()["inflight_bytes"] == 0
+        # Drive deterministically reordered UI events, independent of Pi's model latency.
+        page.evaluate("""() => {
+          window.pushEvent = fields => comm.onMsg({content:{data:{t:"chat",...fields}}});
+          const schedule = window.setTimeout;
+          window.setTimeout = (fn, delay, ...args) => {
+            if (delay === 30000) window.lateTimeout = fn;
+            return schedule(fn, delay, ...args);
+          };
+          comm.send = d => {
+            if (d.t === "prompt") {
+              window.requestId = d.id;
+              pushEvent({kind:"busy",id:d.id});
+            }
+          };
+        }""")
+        field.fill("Sync")
+        ui("#send").click()
+        page.evaluate("lateTimeout()")
+        assert field.input_value() == ""
+        assert "Нет подтверждения" not in ui("#toast").inner_text()
+        assert ui("#send").is_enabled()
+
+        def event(kind, **kwargs):
+            page.evaluate("pushEvent", dict(kind=kind, **kwargs))
+
+        event("thinking_delta", text="Начало")
+        ui(".reasoning summary").last.click()
+        event("thinking_delta", text=" <b>конец</b>")
+        assert ui(".reasoning pre").last.inner_text() == "Начало <b>конец</b>"
+        page.wait_for_timeout(1150)
+        assert "0:01" in ui(".reasoning summary").last.inner_text()
+        event("thinking_end")
+        assert "Рассуждение" in ui(".reasoning summary").last.inner_text()
+        event("tool", id="edit", name="edit", args="a.py", subject="a.py")
+        card = ui(".tool").last
+        card.locator("summary").click()
+        assert "В работе" in card.inner_text()
+        event(
+            "message",
+            row=dict(role="toolResult", id="edit", name="edit", text="Edit\n-1 old\n+1 new"),
+        )
+        assert card.locator(".added").inner_text().strip() == "+1 new"
+        assert card.locator(".removed").inner_text().strip() == "-1 old"
+        assert "Готово" in card.inner_text()
+        first = "Stable **block**.\n\n```python\nprint(12)\n\n"
+        event("delta", text=first)
+        stable = ui(".answer").last.locator("p")
+        stable.wait_for()
+        stable.evaluate("el => el.dataset.retained = 'yes'")
+        rest = "print(34)\n```\n\nLast *line*."
+        event("delta", text=rest)
+        ui(".answer").last.locator("em").wait_for()
+        assert stable.first.get_attribute("data-retained") == "yes"
+        event("message", row={"role": "assistant", "text": first + rest})
+        event("idle", usage=12345)
+        assert stable.first.get_attribute("data-retained") == "yes"
+        assert ui(".answer").last.locator("pre").inner_text() == "print(12)\n\nprint(34)"
+        assert "".join(ui("#context b").inner_text().split()) == "12345/256K"
+        page.evaluate("""() => {
+          window.oldChannel = window.comm;
+          window.comm.send = () => {};
+        }""")
+        field.fill("не потерять")
+        ui("#send").click()
+        event("rejected", id=page.evaluate("requestId"))
+        assert field.input_value() == ""
+        page.evaluate("comm.onClose()")
+        assert field.input_value() == "не потерять"
+        assert ui("#send").is_disabled() and ui("#reconnect").is_visible()
+        page.evaluate("""() => {
+          window.comm = {send(){},open(){},close(){window.disposed = true}};
+          jupyterapp.shell.currentWidget.sessionContext.session.kernel.connectionStatusChanged = {
+            connect(fn){ window.statusChange = fn }, disconnect(){ window.statusChange = null }
+          };
+        }""")
+        ui("#reconnect").click()
+        event("ready", session="abc", rows=[])
+        page.evaluate("oldChannel.onClose()")
+        assert connected()
+        page.evaluate("statusChange(null,'disconnected')")
+        assert ui("#reconnect").is_visible() and ui("#new").is_disabled()
+        assert page.evaluate("statusChange === null")
+        page.evaluate("""() => {
+          delete window.jupyterapp;
+          window.Jupyter = {notebook:{kernel:{comm_manager:{new_comm(){ return {
+            on_msg(fn){window.classicMessage=fn}, on_close(fn){window.classicClose=fn},
+            send(){},close(){window.disposed=true}
+          }}}}}};
+        }""")
+        ui("#reconnect").click()
+        page.evaluate(
+            "classicMessage({content:{data:{t:'chat',kind:'ready',rows:[],session:'abc'}}})"
+        )
+        assert connected()
+        page.evaluate("classicClose()")
+        assert ui("#reconnect").is_visible()
+        ui("#reconnect").click()
+        ui("#expand").click()
+        page.evaluate("document.querySelector('[id^=ka-]').remove()")
+        page.wait_for_function("window.disposed === true")
+        assert not ui("#app").count()
         assert not errors, errors
         print("Browser smoke passed", len(s.requests), term.get_stats())
     finally:

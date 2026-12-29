@@ -6,6 +6,7 @@ function classicKernel(manager) {
         open(info) {
           channel = manager.new_comm(target, info);
           channel.on_msg((msg) => this.onMsg(msg));
+          channel.on_close?.((msg) => this.onClose(msg));
         },
         send(data) {
           channel.send(data);
@@ -18,42 +19,45 @@ function classicKernel(manager) {
   };
 }
 
-function widgetKernel(widget) {
-  const kernel = widget?.sessionContext?.session?.kernel;
-  return typeof kernel?.createComm === "function" ? kernel : null;
+function* notebooks(shell) {
+  if (!shell) return;
+  try {
+    yield shell.currentWidget;
+  } catch {
+    // The active widget may already be disposed.
+  }
+  const widgets = shell.widgets?.("main");
+  if (widgets?.[Symbol.iterator]) yield* widgets;
+  else if (widgets?.next) {
+    // Older Lumino iterators return the widget itself.
+    for (let w = widgets.next(); w && !w.done; w = widgets.next()) yield w.value ?? w;
+  }
 }
 
-function findLiveKernel() {
-  const app = window.jupyterapp;
-  if (!app) {
-    const manager = window.Jupyter?.notebook?.kernel?.comm_manager;
-    if (manager?.new_comm) return { kernel: classicKernel(manager), via: "classic" };
-    return { kernel: null, via: "no_jupyterapp" };
-  }
-
-  try {
-    const kernel = widgetKernel(app.shell?.currentWidget);
-    if (kernel) return { kernel, via: "shell.currentWidget" };
-  } catch {
-    // A closing widget may no longer expose a session. Try the other notebooks.
-  }
-
-  try {
-    const widgets = app.shell?.widgets?.("main");
-    if (typeof widgets?.[Symbol.iterator] === "function") {
-      for (const widget of widgets) {
-        const kernel = widgetKernel(widget);
-        if (kernel) return { kernel, via: "shell.widgets(for-of)" };
-      }
-    } else if (typeof widgets?.next === "function") {
-      // Older Lumino iterators return widgets directly, without { value, done }.
-      for (let widget = widgets.next(); widget; widget = widgets.next()) {
-        const kernel = widgetKernel(widget);
-        if (kernel) return { kernel, via: "shell.widgets(lumino)" };
-      }
+export function findLiveKernel(anchor) {
+  let candidate;
+  for (const widget of notebooks(window.jupyterapp?.shell)) {
+    try {
+      const kernel = widget?.sessionContext?.session?.kernel;
+      if (!kernel?.createComm || kernel.isDisposed) continue;
+      if (widget.node?.contains(anchor)) return { kernel, via: "output" };
+      candidate ??= { kernel, via: "shell" };
+    } catch {
+      // Ignore disposed widgets.
     }
-  } catch {
-    // Jupyter can dispose the shell while this output is being mounted.
   }
-  return { kernel: null, via: "not_found_in_jupyterapp" };
+  if (candidate) return candidate;
+  const manager = window.Jupyter?.notebook?.kernel?.comm_manager;
+  return manager?.new_comm ? { kernel: classicKernel(manager), via: "classic" } : {};
+}
+
+export function watchConnection(kernel, disconnected) {
+  const change = (_, state) => {
+    if (["disconnected", "dead", "restarting", "autorestarting"].includes(state)) disconnected();
+  };
+  const signals = [kernel.connectionStatusChanged, kernel.statusChanged];
+  for (const signal of signals) signal?.connect(change);
+  return () => {
+    for (const signal of signals) signal?.disconnect(change);
+  };
 }

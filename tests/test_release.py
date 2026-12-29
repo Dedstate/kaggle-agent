@@ -251,6 +251,7 @@ class Checks(Temp):
         with (
             patch("agent.launcher.require_t4"),
             patch("agent.launcher.tempfile.mkdtemp", return_value=str(work)),
+            patch("agent.launcher.find_stores", return_value=(self.root, self.root)),
             patch("agent.launcher.unpack_runtime"),
             patch("agent.launcher.models"),
             patch("agent.launcher.preflight"),
@@ -290,7 +291,7 @@ class Checks(Temp):
             self.assertIn("vendor/oppi/LICENSE", z.namelist())
             self.assertIn("agent/ui/package-lock.json", z.namelist())
             self.assertIn("agent/chat.ts", z.namelist())
-            for asset in ("chat.css", "chat.js", "chat.html", "kernel.js"):
+            for asset in ("chat.css", "chat.js", "chat.html", "kernel.js", "widget.js"):
                 self.assertIn("agent/ui/" + asset, z.namelist())
             self.assertIn("package-lock.json", z.namelist())
             for name in z.namelist():

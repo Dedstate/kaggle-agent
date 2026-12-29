@@ -2,10 +2,10 @@
 
 import hashlib
 import json
-import shutil
 import tempfile
 import uuid
 import zipfile
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
@@ -33,34 +33,74 @@ def allowed(name: str) -> bool:
     )
 
 
+def _origin(kind: str, source: Path) -> str:
+    return json.dumps([kind, str(source.resolve())])
+
+
+def open_workspace(root: Path, archive: Path | None, project: Path | None) -> None:
+    if root.exists():
+        marker = root / ".origin"
+        if archive or project:
+            expected = _origin("restore", archive) if archive else _origin("project", project)
+            if not marker.is_file() or marker.read_text() != expected:
+                raise FileExistsError(
+                    "A different workspace exists. Clear PROJECT and RESTORE to resume and export it first."
+                )
+        print(f"Resuming local workspace: {root}")
+    elif archive:
+        restore(archive, root, remember=True)
+    elif project:
+        import_project(project, root)
+
+
 def import_project(source: Path, root: Path) -> None:
     """Import a private text project, never executable configuration or links."""
     if not source.is_dir() or source.is_symlink() or root.exists():
         raise ValueError("Expected project directory and fresh state")
     total = count = 0
+    skipped = Counter()
+    examples = []
+
+    def skip(reason: str) -> None:
+        skipped[reason] += 1
+        if len(examples) < 10:
+            examples.append(f"{name!r} ({reason})")
+
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
         for path in sorted(source.rglob("*")):
             name = "workspace/" + path.relative_to(source).as_posix()
-            if path.is_symlink() or not path.is_file() or not allowed(name):
+            if path.is_symlink():
+                skip("symlink")
                 continue
-            size = path.stat().st_size
-            if size > MAX_PROJECT_FILE_BYTES:
+            if path.is_dir():
                 continue
+            if not path.is_file() or not allowed(name):
+                skip("excluded")
+                continue
+            if path.stat().st_size > MAX_PROJECT_FILE_BYTES:
+                skip("over 512 KiB")
+                continue
+            data = path.read_bytes()
             try:
-                text = path.read_text()
+                data.decode("utf-8")
             except UnicodeDecodeError:
+                skip("invalid UTF-8")
                 continue
-            if "\0" in text:
+            if b"\0" in data:
+                skip("binary")
                 continue
-            total += size
+            total += len(data)
             count += 1
             if total > MAX_PROJECT_BYTES or count > MAX_PROJECT_FILES:
                 raise ValueError("Project exceeds 64 MiB or 1024 text files")
             dest = Path(tmp) / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, dest)
+            dest.write_bytes(data)
+        if skipped:
+            print(f"Skipped {skipped.total()} entries: {dict(skipped)}", *examples, sep="\n")
         if not count:
             raise ValueError("No supported text files")
+        (Path(tmp) / ".origin").write_text(_origin("project", source))
         Path(tmp).rename(root)
     print(f"Imported {count} project files")
 
@@ -121,7 +161,7 @@ def _read_manifest(archive: zipfile.ZipFile) -> dict[str, str]:
     return files
 
 
-def restore(archive: Path, root: Path) -> None:
+def restore(archive: Path, root: Path, *, remember: bool = False) -> None:
     if root.exists():
         raise FileExistsError(root)
     with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory(dir=root.parent) as tmp:
@@ -134,4 +174,6 @@ def restore(archive: Path, root: Path) -> None:
             p = Path(tmp) / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
+        if remember:
+            (Path(tmp) / ".origin").write_text(_origin("restore", archive))
         Path(tmp).rename(root)

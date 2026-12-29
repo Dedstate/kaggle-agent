@@ -29,9 +29,12 @@ SCALARS = {
 
 def metadata(path: Path) -> dict:
     with path.open("rb") as f:
+        offset = 0
 
         def read(n: int) -> bytes:
-            if n > MAX_READ_BYTES or f.tell() + n > MAX_HEADER_BYTES:
+            nonlocal offset
+            offset += n
+            if n > MAX_READ_BYTES or offset > MAX_HEADER_BYTES:
                 raise ValueError("GGUF metadata limit")
             raw = f.read(n)
             if len(raw) != n:
@@ -74,19 +77,23 @@ def metadata(path: Path) -> dict:
             elem, count = num("I"), num("Q")
             if count > MAX_ARRAY_LENGTH:
                 raise ValueError("Excessive array")
+            if elem not in SCALARS and elem != GGUF_STRING:
+                raise ValueError(f"Unsupported GGUF array type {elem} for {key}")
             if key == "dflash.target_layers":
+                if elem not in (0, 1, 2, 3, 4, 5, 10, 11):
+                    raise ValueError("Expected integer DFlash target layers")
                 info[key] = [scalar(elem) for _ in range(count)]
             elif elem == GGUF_STRING:
                 info[key] = string_array_digest(count)
             else:
                 read(count * struct.calcsize("<" + SCALARS[elem]))
-        names = set()
+        selector = False
         for _ in range(tensors):
-            names.add(string().decode())
+            selector |= string().decode() == "selector_hidden.weight"
             dimensions = num("I")
             # Each dimension is uint64, followed by a uint32 type and a uint64 offset.
             read(8 * dimensions + 12)
-        info["selector"] = "selector_hidden.weight" in names
+        info["selector"] = selector
         return info
 
 
@@ -102,12 +109,16 @@ def validate(paths: dict[str, Path]) -> None:
     layers = draft.get("dflash.target_layers", [])
     if (
         draft.get("general.architecture") != b"dflash"
-        or not draft["selector"]
+        or not draft.get("selector")
+        or not isinstance(layers, list)
         or not layers
+        or not isinstance(target.get(arch + ".block_count"), int)
+        or not isinstance(target.get(arch + ".embedding_length"), int)
+        or not isinstance(target.get("tokenizer.ggml.tokens"), bytes)
         or min(layers) < 0
         or max(layers) > target[arch + ".block_count"]
-        or draft["dflash.embedding_length"] != target[arch + ".embedding_length"]
-        or draft["tokenizer.ggml.tokens"] != target["tokenizer.ggml.tokens"]
+        or draft.get("dflash.embedding_length") != target[arch + ".embedding_length"]
+        or draft.get("tokenizer.ggml.tokens") != target["tokenizer.ggml.tokens"]
         or draft.get("dflash.block_size") != 16
     ):
         raise ValueError(

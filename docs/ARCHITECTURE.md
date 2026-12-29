@@ -25,7 +25,9 @@ Set these options in the first code cell with `ACTION = "chat"`. Replace the exa
 | Copy a text project into a fresh workspace | `"/kaggle/input/my-project/src"` | `None` |
 | Restore files and Pi history in a fresh session | `None` | `"/kaggle/input/my-backup/session.zip"` |
 
-Imports skip symbolic links, binary files, and files over 512 KiB. A project can contain up to 1,024 imported files totaling 64 MiB. Edits apply to the working copy.
+Imports skip symbolic links, binary files, and files over 512 KiB. A project can contain up to 1,024 imported files totaling 64 MiB. The import summary shows counts by reason and up to ten skipped paths. Edits apply to the working copy.
+
+After an interrupted start, rerun with the same project or archive path. The local workspace takes precedence, even if the input at that path has changed. A different input path stops the launch. Clear both settings to resume and export the existing workspace before switching projects. Only the local workspace holds the source marker.
 
 ## Move between chat and the terminal
 
@@ -37,10 +39,13 @@ The widget uses Russian labels. The icons and shortcuts below work throughout a 
 | <kbd>Esc</kbd> | Stop the current response |
 | Paperclip | Include up to 12 KiB of UTF-8 text in the conversation |
 | Terminal icon · <kbd>Alt</kbd> + <kbd>I</kbd> | Open Pi or return to chat |
-| Plus sign · Clock | Start a conversation or reopen one from history |
+| Split icon | Show both views at widths of at least 1,024 px |
+| Plus sign · Clock | Start a conversation or search by title or ID. Use arrow keys and Enter to reopen one. |
 | `/session` · `/tree` · `/compact` | Inspect the session, navigate its branches, or compact the context in Pi |
 
-Chat shows up to 150 recent messages from the active branch. The assistant’s text streams as it arrives. Expand a completed tool call to see its output.
+Chat shows up to 150 recent messages from the active branch. Expand the live reasoning block to see the model’s streamed reasoning and elapsed time. The chat preserves completed Markdown blocks as the answer grows. Tool cards show argument previews, the final result and changed lines for edits. Use the terminal for longer output. The footer shows Pi’s estimated token usage when available. Click it for session details.
+
+If Jupyter disconnects, check the last prompt in the terminal after reconnecting before sending it again. A new Comm resumes Pi from local history. A running generation can be interrupted when the connection closes.
 
 ## Save and resume
 

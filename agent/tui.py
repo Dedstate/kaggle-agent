@@ -8,7 +8,6 @@ import fcntl
 import json
 import os
 import pty
-import re
 import select
 import signal
 import socket
@@ -91,11 +90,10 @@ class KaggleCommTerminalV3:
     SMALL_CHUNK_WAIT = 0.0015
     TERMINATE_TIMEOUT = 3
     KILL_TIMEOUT = 5
-    THREAD_JOIN_TIMEOUT = 1
 
     def __init__(self, base_cmd: list[str], cwd: Path, extra_env: dict[str, str]) -> None:
         self.sessions = Path(extra_env["PI_CODING_AGENT_DIR"]).parent / "sessions"
-        self._load_assets(Path(base_cmd[0]).parents[1])
+        self._lifecycle = threading.RLock()
         self._event_reader = None
         self._channel: socket.socket | None = None
         self.closed = False
@@ -147,40 +145,6 @@ class KaggleCommTerminalV3:
             raise RuntimeError("Не найден IPython kernel для регистрации Jupyter Comm.")
         ip.kernel.comm_manager.register_target(self.TARGET_NAME, self._on_comm_open)
 
-    def _load_assets(self, modules: Path) -> None:
-        def asset(name: str) -> str:
-            root = (
-                modules.parent / "agent/ui/node_modules" if name.startswith("@xterm/") else modules
-            )
-            text = (root / name).read_text()
-            text = re.sub(r"//[#@]\s*sourceMappingURL=.*$", "", text, flags=re.MULTILINE)
-            return re.sub(r"</(script|style)", r"<\/\1", text, flags=re.IGNORECASE)
-
-        self.css = asset("@xterm/xterm/css/xterm.css")
-        self.js = asset("@xterm/xterm/lib/xterm.js")
-        self.fit = asset("@xterm/addon-fit/lib/addon-fit.js")
-        self.marked = asset("marked/lib/marked.umd.js")
-        # Keep highlighting inside the widget, even when the notebook is offline.
-        self.highlight = asset("highlight.js/lib/core.js")
-        languages = (
-            "python",
-            "javascript",
-            "typescript",
-            "json",
-            "bash",
-            "sql",
-            "css",
-            "xml",
-            "cpp",
-            "java",
-        )
-        self.grammars = "\n".join(
-            f'hljs.registerLanguage("{lang}", library(function(module) {{\n'
-            + asset(f"highlight.js/lib/languages/{lang}.js")
-            + "\n}));"
-            for lang in languages
-        )
-
     def get_stats(self) -> dict:
         with self._tx_lock:
             s = dict(self.stats)
@@ -193,12 +157,21 @@ class KaggleCommTerminalV3:
         s["wire_to_raw_ratio"] = round(s["tx_wire_bytes"] / raw, 2) if raw else 0.0
         return s
 
-    def _comm_send(self, data: dict, buffers: list[bytes] | None = None) -> None:
+    def _comm_send(
+        self,
+        data: dict,
+        buffers: list[bytes] | None = None,
+        *,
+        stopped: threading.Event | None = None,
+    ) -> None:
         comm = self._comm
         if comm is None:
             return
 
         def _do_send():
+            # The notebook loop can run this callback after a switch or reconnect.
+            if comm is not self._comm or (stopped is not None and stopped.is_set()):
+                return
             try:
                 if buffers:
                     comm.send(data=data, buffers=buffers)
@@ -215,11 +188,11 @@ class KaggleCommTerminalV3:
         else:
             _do_send()
 
-    def _write_pty(self, payload: bytes) -> None:
+    def _write_pty(self, payload: bytes, stopped: threading.Event | None = None) -> None:
         # Switching sessions can close the PTY while input is waiting to be written.
         with self._write_lock, contextlib.suppress(OSError):
             fd = self._master_fd
-            if fd is None:
+            if fd is None or (stopped is not None and stopped is not self._stop_evt):
                 return
             remaining = memoryview(payload)
             while remaining and not self._stop_evt.is_set() and self._master_fd == fd:
@@ -241,7 +214,7 @@ class KaggleCommTerminalV3:
                 for payload, delay_s in steps:
                     if stopped.is_set() or self._master_fd is None:
                         return
-                    self._write_pty(payload)
+                    self._write_pty(payload, stopped)
                     if stopped.wait(delay_s):
                         return
 
@@ -251,6 +224,11 @@ class KaggleCommTerminalV3:
         data = (open_msg.get("content") or {}).get("data") or {}
         if self.closed or data.get("uid") != self.uid:
             return
+        if self._comm is not None:
+            self.stop_pty()
+            old, self._comm = self._comm, None
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                old.close()
         self._comm = comm
         self._use_binary = False
         comm.on_msg(lambda msg: self._on_comm_msg(msg) if self._comm is comm else None)
@@ -258,6 +236,7 @@ class KaggleCommTerminalV3:
 
         with self._tx_lock:
             self.stats["transport"] = "native_jupyter_comm"
+            self.stats["binary_buffers"] = False
             self.stats["comm_info"] = data.get("info")
 
         self._comm_send({"t": "bin_probe"}, buffers=[b"PING"])
@@ -268,17 +247,21 @@ class KaggleCommTerminalV3:
 
     def _on_comm_close(self, _msg):
         self._comm = None
+        with self._tx_lock:
+            self.stats["transport"] = "disconnected"
+            self.stats["binary_buffers"] = False
         self.stop_pty()
 
-    def _send_chat_request(self, kind: str, text: str) -> None:
-        channel = self._channel
+    def _send_chat_request(self, kind: str, text: str, request_id: int | None) -> None:
+        channel, stopped = self._channel, self._stop_evt
         if channel is None:
+            self._comm_send({"t": "chat", "kind": "exit"})
             return
-        request = json.dumps({"kind": kind, "text": text}, ensure_ascii=False)
+        request = json.dumps({"kind": kind, "text": text, "id": request_id}, ensure_ascii=False)
         try:
             channel.sendall((request + "\n").encode())
         except OSError:
-            self._comm_send({"t": "chat", "kind": "exit"})
+            self._comm_send({"t": "chat", "kind": "exit"}, stopped=stopped)
 
     def _on_comm_msg(self, msg: dict) -> None:
         data = (msg.get("content") or {}).get("data") or {}
@@ -293,7 +276,7 @@ class KaggleCommTerminalV3:
             if text:
                 self._write_pty(str(text).encode("utf-8"))
         elif mtype in ("prompt", "abort"):
-            self._send_chat_request(mtype, str(data.get("d") or ""))
+            self._send_chat_request(mtype, str(data.get("d") or ""), data.get("id"))
         elif mtype == "submit":
             self._submit_from_composer(str(data.get("d") or ""))
         elif mtype == "a":
@@ -329,7 +312,10 @@ class KaggleCommTerminalV3:
                 resume=mtype == "resume_session",
             )
 
-    def _send_pty_chunk(self, raw_bytes: bytes) -> None:
+    def _send_pty_chunk(self, raw_bytes: bytes, stopped: threading.Event | None = None) -> None:
+        stopped = stopped or self._stop_evt
+        if stopped.is_set():
+            return
         if not raw_bytes or self._comm is None:
             return
         self._bracketed_paste = _update_bracketed_paste_state(raw_bytes, self._bracketed_paste)
@@ -356,7 +342,7 @@ class KaggleCommTerminalV3:
                 self.stats["tx_wire_bytes"] += len(b64) + self.BASE64_HEADER_BYTES
                 buffers = None
 
-        self._comm_send(header, buffers=buffers)
+        self._comm_send(header, buffers=buffers, stopped=stopped)
 
     def _handle_tx_ack(self, ack_seq: int) -> None:
         with self._tx_lock:
@@ -413,13 +399,13 @@ class KaggleCommTerminalV3:
                     if stopped.is_set():
                         return
                     event = json.loads(line)
-                    self._comm_send({"t": "chat", **event})
+                    self._comm_send({"t": "chat", **event}, stopped=stopped)
         except (OSError, ValueError):
             # The child may stop in the middle of a frame.
             pass
         finally:
             if not stopped.is_set():
-                self._comm_send({"t": "chat", "kind": "exit"})
+                self._comm_send({"t": "chat", "kind": "exit"}, stopped=stopped)
 
     def start_pty(
         self,
@@ -428,33 +414,25 @@ class KaggleCommTerminalV3:
         resume: bool = False,
         session: str | None = None,
     ) -> None:
-        if self.closed:
-            return
-        self.stop_pty()
-        with self._tx_lock:
-            self._inflight.clear()
-            self._inflight_bytes = 0
-            self._tx_ack = self._tx_seq
-        self._bracketed_paste = False
-        self._ack_evt.set()
-
-        cmd = list(self.base_cmd)
-        cmd += ["-e", str(Path(__file__).with_name("chat.ts"))]
-        if session:
-            cmd += ["--session", str(self.sessions / session)]
-        elif resume and any(self.sessions.glob("*.jsonl")):
-            cmd.append("--continue")
-
-        self._spawn_pi(cmd)
-        self._set_winsize(rows, cols)
-
-        self._stop_evt = threading.Event()
-        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader_thread.start()
-        self._event_reader = threading.Thread(
-            target=self._events, args=(self._channel, self._stop_evt), daemon=True
-        )
-        self._event_reader.start()
+        with self._lifecycle:
+            if self.closed:
+                return
+            self.stop_pty()
+            self._stop_evt = threading.Event()
+            self._bracketed_paste = False
+            cmd = [*self.base_cmd, "-e", str(Path(__file__).with_name("chat.ts"))]
+            if session:
+                cmd += ["--session", str(self.sessions / session)]
+            elif resume and any(self.sessions.glob("*.jsonl")):
+                cmd.append("--continue")
+            self._spawn_pi(cmd)
+            self._set_winsize(rows, cols)
+            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader_thread.start()
+            self._event_reader = threading.Thread(
+                target=self._events, args=(self._channel, self._stop_evt), daemon=True
+            )
+            self._event_reader.start()
 
     def _spawn_pi(self, cmd: list[str]) -> None:
         master_fd, slave_fd = pty.openpty()
@@ -536,11 +514,11 @@ class KaggleCommTerminalV3:
         return bytes(buf), False
 
     def _read_loop(self) -> None:
-        fd = self._master_fd
+        fd, stopped = self._master_fd, self._stop_evt
         if fd is None:
             return
         os.set_blocking(fd, False)
-        while not self._stop_evt.is_set():
+        while not stopped.is_set():
             if self._need_backpressure():
                 self._wait_for_ack()
                 continue
@@ -553,12 +531,13 @@ class KaggleCommTerminalV3:
             if not first:
                 break
             chunk, eof = self._coalesce(fd, first)
-            self._send_pty_chunk(chunk)
+            self._send_pty_chunk(chunk, stopped)
             if eof:
                 break
-        self._send_pty_chunk(
-            b"\r\n\x1b[33m[Pi exited - start a new chat or open history]\x1b[0m\r\n"
-        )
+        if not stopped.is_set():
+            self._send_pty_chunk(
+                b"\r\n\x1b[33m[Pi exited - start a new chat or open history]\x1b[0m\r\n", stopped
+            )
 
     def close(self) -> None:
         self.closed = True
@@ -568,68 +547,45 @@ class KaggleCommTerminalV3:
             comm.close()
 
     def stop_pty(self) -> None:
-        self._stop_evt.set()
-        self._ack_evt.set()
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-                self._proc.wait(timeout=self.TERMINATE_TIMEOUT)
-            except (OSError, subprocess.TimeoutExpired):
+        with self._lifecycle:
+            self._stop_evt.set()
+            self._ack_evt.set()
+            if self._channel:
                 with contextlib.suppress(OSError):
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-        if self._master_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._master_fd)
-        if self._proc is not None:
-            self._proc.wait(timeout=self.KILL_TIMEOUT)
-        if self._reader_thread:
-            self._reader_thread.join(timeout=self.THREAD_JOIN_TIMEOUT)
-        if self._channel:
-            self._channel.close()
-            self._channel = None
-        if self._event_reader:
-            self._event_reader.join(timeout=self.THREAD_JOIN_TIMEOUT)
-        self._master_fd = None
-        self._proc = None
+                    self._channel.shutdown(socket.SHUT_RDWR)
+                self._channel.close()
+                self._channel = None
+            if self._proc is not None:
+                if self._proc.poll() is None:
+                    try:
+                        os.killpg(self._proc.pid, signal.SIGTERM)
+                        self._proc.wait(timeout=self.TERMINATE_TIMEOUT)
+                    except (OSError, subprocess.TimeoutExpired):
+                        with contextlib.suppress(OSError):
+                            os.killpg(self._proc.pid, signal.SIGKILL)
+                self._proc.wait(timeout=self.KILL_TIMEOUT)
+                self._proc = None
+            # Readers only block on bounded select/ACK waits or the socket shut down above.
+            # Join before closing the fd so a new PTY cannot inherit a live reader.
+            for reader in (self._reader_thread, self._event_reader):
+                if reader:
+                    reader.join()
+            self._reader_thread = self._event_reader = None
+            with self._write_lock:
+                if self._master_fd is not None:
+                    os.close(self._master_fd)
+                    self._master_fd = None
+            with self._tx_lock:
+                self._inflight.clear()
+                self._inflight_bytes = 0
+                self._tx_ack = self._tx_seq
 
     def show(self) -> None:
-        ui = Path(__file__).with_name("ui")
-        markup = (ui / "chat.html").read_text()
-        styles = (ui / "chat.css").read_text()
-        kernel = (ui / "kernel.js").read_text()
-        client = (ui / "chat.js").read_text()
-        # Keep CSS inside the widget and load dependencies from the pinned Runtime Store.
-        html_doc = f"""
-<div id="ka-{self.uid}"></div>
-<script>
-(() => {{
-  const uid = "{self.uid}", targetName = "{self.TARGET_NAME}";
-  const contextSize = {CONTEXT};
-  const anchor = document.getElementById("ka-" + uid);
-  const host = document.createElement("div");
-  anchor.append(host);
-  const shadow = host.attachShadow({{mode:"open"}});
-  shadow.innerHTML = {json.dumps("<style>" + self.css + styles + "</style>" + markup, ensure_ascii=False)};
-  function library(factory) {{
-    const module = {{exports:{{}}}};
-    factory.call(window, module, module.exports, undefined);
-    return module.exports;
-  }}
-  const {{Terminal}} = library(function(module,exports,define) {{
-    {self.js}
-  }});
-  const {{FitAddon}} = library(function(module,exports,define) {{
-    {self.fit}
-  }});
-  const marked = library(function(module,exports,define) {{
-    {self.marked}
-  }});
-  const hljs = library(function(module,exports,window) {{
-    {self.highlight}
-  }});
-  {self.grammars}
-  {kernel}
-  {client}
-}})();
-</script>"""
-        display(HTML(html_doc))
+        bundle = (Path(__file__).parent / "ui/widget.js").read_text()
+        display(
+            HTML(
+                f'<div id="ka-{self.uid}"></div>'
+                f'<script>(() => {{const uid="{self.uid}", targetName="{self.TARGET_NAME}", '
+                f"contextSize={CONTEXT};\n{bundle}\n}})();</script>"
+            )
+        )

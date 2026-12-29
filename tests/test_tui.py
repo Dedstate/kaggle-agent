@@ -75,6 +75,38 @@ class Terminal(unittest.TestCase):
         self.assertEqual(frames[0], b"last")
         self.assertIn(b"Pi exited", frames[1])
 
+    def test_switch_drops_queued_events_and_stale_writes(self):
+        callbacks = []
+        self.term._loop = SimpleNamespace(
+            is_running=lambda: True, call_soon_threadsafe=callbacks.append
+        )
+        self.term._comm = self.comm
+        stopped = self.term._stop_evt
+        self.term._send_pty_chunk(b"old")
+        self.term._comm_send({"t": "chat", "kind": "exit"}, stopped=stopped)
+        self.term.stop_pty()
+        self.term._stop_evt = tui.threading.Event()
+        for callback in callbacks:
+            callback()
+        self.assertFalse(self.comm.frames)
+        self.assertEqual(self.term.get_stats()["inflight_bytes"], 0)
+        reader, writer = os.pipe()
+        self.term._master_fd = writer
+        self.term._write_pty(b"old", stopped)
+        self.term._write_pty(b"new")
+        self.term.stop_pty()
+        with os.fdopen(reader, "rb") as stream:
+            self.assertEqual(stream.read(), b"new")
+
+    def test_intentional_stop_has_no_banner(self):
+        self.term._comm = self.comm
+        reader, writer = os.pipe()
+        self.term._master_fd = reader
+        os.close(writer)
+        self.term._stop_evt.set()
+        self.term._read_loop()
+        self.assertEqual(self.comm.frames, [])
+
     def test_history(self):
         folder = self.term.sessions
         header = {"type": "session", "id": "abc"}

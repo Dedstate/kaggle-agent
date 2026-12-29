@@ -10,7 +10,7 @@ Chat and the terminal share one session. Inference runs locally through llama.cp
 [![License: MIT](https://img.shields.io/badge/license-MIT-357a51)](LICENSE)
 [![Kaggle hardware: two T4 GPUs](https://img.shields.io/badge/Kaggle-2%C3%97%20T4-1479b8)](docs/BASELINES.md)
 
-**[Download the Launcher](https://github.com/Dedstate/kaggle-agent/raw/refs/heads/main/notebooks/Kaggle_Launcher.ipynb)** · [Quick start](#quick-start) · [Session guide](docs/ARCHITECTURE.md) · [Build and test](docs/ACCEPTANCE.md)
+**[Download the Launcher](https://github.com/Dedstate/kaggle-agent/releases/latest/download/Kaggle_Launcher.ipynb)** · [Quick start](#quick-start) · [Session guide](docs/ARCHITECTURE.md) · [Build and test](docs/ACCEPTANCE.md)
 
 </div>
 
@@ -27,7 +27,7 @@ Watch Oppi write and run `scores.py`, then follow the conversation into the Pi t
 > [!IMPORTANT]
 > Use a private Kaggle notebook with **Kaggle Secrets disabled**. Bash runs with the permissions of the notebook container. Only open projects and inputs you trust.
 
-1. **Import the [Launcher](notebooks/Kaggle_Launcher.ipynb) into Kaggle.** Keep Internet enabled so the notebook can fetch `main` from GitHub. For offline use after setup, download a [standalone build](docs/ACCEPTANCE.md#standalone-launcher) and keep `REF = "embedded"`.
+1. **Import the [standalone Launcher](https://github.com/Dedstate/kaggle-agent/releases/latest/download/Kaggle_Launcher.ipynb) into Kaggle.** Keep `REF = "embedded"` for offline use after setup. The [source notebook](notebooks/Kaggle_Launcher.ipynb) fetches `main` from GitHub and needs Internet access.
 2. **Prepare the two stores on CPU.** Make two copies of the notebook with Internet enabled. Set `ACTION = "runtime"` in one and `ACTION = "model"` in the other. Choose **Save & Run All** in each to create two reusable outputs.
 3. **Check the setup on CPU.** In your working notebook, attach both outputs with **Add Input**. Set `ACTION = "doctor"` and run the first three code cells. Look for `Pi 1.2.0 + Oppi READY` and the paths to both verified GGUF files.
 4. **Start a chat.** Select **2 × T4**, set `ACTION = "chat"`, and run the first three code cells again.
@@ -37,6 +37,8 @@ Watch Oppi write and run `scores.py`, then follow the conversation into the Pi t
 5. **Save your work.** Set `FINISH = True` in the last cell and run only that cell. Download the private ZIP from `/kaggle/working/exports/` before stopping the Kaggle session.
 
 See the [session guide](docs/ARCHITECTURE.md) for project imports, keyboard shortcuts, and restoring a saved conversation.
+
+After the first answer, run `session.timings()` in a new cell to inspect [startup and prefill times](docs/BASELINES.md#measuring-a-real-kaggle-session). The [CPU comparison](docs/BASELINES.md#210-startup-measurements) uses real runtime archives and sparse files sized like the model weights.
 
 ## Target configuration
 

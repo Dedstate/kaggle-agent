@@ -8,7 +8,6 @@ from pathlib import Path
 from .inference import ALIAS, CONTEXT, MAX_TOKENS, REASONING
 from .stores import ROOT, node_bin, write_json
 
-VERSION_TIMEOUT = 30
 RPC_TIMEOUT = 60
 OPPI = ROOT / "vendor/oppi/extension/oppi.ts"
 PI_VERSION = json.loads((ROOT / "package.json").read_text())["dependencies"][
@@ -70,9 +69,13 @@ def configure(runtime: Path, state: Path, port: int) -> tuple[list[str], Path, d
 
 
 def preflight(args: list[str], cwd: Path, env: dict[str, str]) -> None:
-    version = subprocess.check_output(
-        [args[0], "--version"], env=env, cwd=cwd, text=True, timeout=VERSION_TIMEOUT
-    ).strip()
+    # Verify the installed CLI and its version without starting a second Node process.
+    cli = Path(args[0])
+    package = cli.parents[1] / "@earendil-works/pi-coding-agent"
+    metadata = json.loads((package / "package.json").read_text())
+    if cli.resolve() != (package / metadata["bin"]["pi"]).resolve():
+        raise RuntimeError("Unexpected Pi executable")
+    version = metadata["version"]
     if version != PI_VERSION:
         raise RuntimeError(f"Expected Pi {PI_VERSION}, found {version}")
     # Ask Pi for its resolved configuration without invoking the model.

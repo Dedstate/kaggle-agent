@@ -1,6 +1,45 @@
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import terminalStyles from "@xterm/xterm/css/xterm.css";
+import { marked } from "marked";
+import hljs from "highlight.js/lib/core";
+import { findLiveKernel, watchConnection } from "./kernel.js";
+import styles from "./chat.css";
+import markup from "./chat.html";
+import python from "highlight.js/lib/languages/python";
+import javascript from "highlight.js/lib/languages/javascript";
+import typescript from "highlight.js/lib/languages/typescript";
+import json from "highlight.js/lib/languages/json";
+import bash from "highlight.js/lib/languages/bash";
+import sql from "highlight.js/lib/languages/sql";
+import css from "highlight.js/lib/languages/css";
+import xml from "highlight.js/lib/languages/xml";
+import cpp from "highlight.js/lib/languages/cpp";
+import java from "highlight.js/lib/languages/java";
+
+for (const [name, grammar] of Object.entries({
+  python,
+  javascript,
+  typescript,
+  json,
+  bash,
+  sql,
+  css,
+  xml,
+  cpp,
+  java,
+}))
+  hljs.registerLanguage(name, grammar);
+
+const anchor = document.getElementById("ka-" + uid);
+const host = document.createElement("div");
+anchor.append(host);
+const shadow = host.attachShadow({ mode: "open" });
+shadow.innerHTML = "<style>" + terminalStyles + styles + "</style>" + markup;
+
 const TOAST_MS = 3200;
 const STARTUP_TIMEOUT_MS = 15_000;
-const PROMPT_TIMEOUT_MS = 8000;
+const PROMPT_TIMEOUT_MS = 30_000;
 const RESIZE_DELAY_MS = 60;
 const ACK_DELAY_MS = 16;
 const MAX_ATTACHMENT_BYTES = 12 * 1024;
@@ -19,6 +58,7 @@ const paths = {
   plus: "M12 5v14M5 12h14",
   x: "M6 6l12 12M6 18L18 6",
   history: "M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
+  split: "M3 4h18v16H3zM12 4v16",
   terminal: "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM7 9l3 3-3 3m6 0h4",
   chat: "M6 18l-3 3V6q0-3 3-3h12q3 0 3 3v9q0 3-3 3ZM8 9h8M8 13h5",
   expand: "M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6",
@@ -141,9 +181,9 @@ function copyButton(text, label) {
 }
 
 // Highlight only complete snippets. Streaming text can end mid-token.
-function snippet(text, lang) {
+function snippet(text, lang, partial) {
   const pre = node("pre", "", text);
-  if (stream || !lang || text.length > MAX_HIGHLIGHT_CHARS || !hljs.getLanguage(lang)) return pre;
+  if (partial || !lang || text.length > MAX_HIGHLIGHT_CHARS || !hljs.getLanguage(lang)) return pre;
   function paint(token) {
     if (typeof token === "string") return document.createTextNode(token);
     const el = node("span", "syntax-" + token.kind);
@@ -189,7 +229,7 @@ function renderTable(token) {
 }
 
 // Model text never enters innerHTML.
-function render(tokens, parent) {
+function render(tokens, parent, partial = false) {
   for (const t of tokens || []) {
     const inline = {
       paragraph: "p",
@@ -210,7 +250,7 @@ function render(tokens, parent) {
         node("span", "", (t.lang || "Код").split(/\s/)[0].slice(0, 36)),
         copyButton(t.text, "Копировать"),
       );
-      block.append(bar, snippet(t.text, t.lang?.split(/\s/)[0]));
+      block.append(bar, snippet(t.text, t.lang?.split(/\s/)[0], partial));
       parent.append(block);
     } else if (t.type === "codespan") parent.append(node("code", "", t.text));
     else if (t.type === "list") parent.append(renderList(t));
@@ -228,14 +268,123 @@ function render(tokens, parent) {
     else if (t.type !== "space") parent.append(document.createTextNode(t.text ?? t.raw));
   }
 }
-function markdown(target, text) {
+// Keep the last top-level block mutable: a later line can turn it into a table,
+// continue a list, or close a fence. Never split Markdown on blank lines inside code.
+function markdown(answer, text, final = false) {
+  const { body, tail } = answer;
   try {
-    const fragment = document.createDocumentFragment();
-    render(marked.lexer(text, { gfm: true, breaks: true }), fragment);
-    target.replaceChildren(fragment);
+    if (final && (!text.startsWith(answer.text) || /^ {0,3}\[.+?\]:/m.test(text))) {
+      // Pi corrected the stream or a later reference definition affects earlier blocks.
+      body.replaceChildren(tail);
+      answer.offset = 0;
+    }
+    const source = text.slice(answer.offset);
+    const tokens = marked.lexer(source, { gfm: true, breaks: true });
+    let cut = tokens.length;
+    if (!final) {
+      while (cut && tokens[cut - 1].type === "space") cut--;
+      cut = Math.max(0, cut - 1);
+    }
+    if (cut) {
+      const blocks = tokens.slice(0, cut);
+      const frozen = document.createDocumentFragment();
+      render(blocks, frozen);
+      tail.before(frozen);
+      answer.offset += blocks.reduce((size, token) => size + token.raw.length, 0);
+    }
+    if (final) tail.remove();
+    else {
+      const fragment = document.createDocumentFragment();
+      render(tokens.slice(cut), fragment, true);
+      tail.replaceChildren(fragment);
+    }
   } catch {
-    target.replaceChildren(node("pre", "", text));
+    tail.replaceChildren(node("pre", "", text.slice(answer.offset)));
   }
+}
+
+const tools = new Map();
+const toolNames = { read: "Чтение", write: "Запись", edit: "Правка", bash: "Bash" };
+function toolCard(item) {
+  const complete = item.role === "toolResult";
+  let detail = tools.get(item.id);
+  if (!detail) {
+    detail = node("details", "tool");
+    const header = node("summary");
+    header.append(
+      node("strong", "", toolNames[item.name] || item.name),
+      node("code", "", item.subject),
+      node("span", "outcome"),
+    );
+    detail.append(header);
+    if (item.args) detail.append(node("pre", "arguments", item.args));
+    feed.append(detail);
+  }
+  const outcome = detail.querySelector(".outcome");
+  if (!complete) {
+    tools.set(item.id, detail);
+    outcome.textContent = "В работе…";
+    return;
+  }
+  tools.delete(item.id);
+  detail.classList.add(item.failed ? "fail" : "done");
+  outcome.textContent = item.failed ? "Ошибка" : "Готово";
+  const result = node("pre", "result");
+  if (item.name === "edit" && !item.failed) {
+    const lines = item.text.split("\n");
+    for (const line of lines.slice(0, 18)) {
+      result.append(
+        node("span", line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "", line + "\n"),
+      );
+    }
+    if (lines.length > 18) result.append("… Продолжение в терминале");
+  } else result.textContent = item.text || "Без вывода";
+  detail.append(result);
+}
+
+let reasoning;
+function reason(text) {
+  thinking.remove();
+  if (!reasoning) {
+    const block = node("details", "reasoning");
+    const summary = node("summary");
+    const body = node("pre");
+    const content = document.createTextNode("");
+    body.append(content);
+    block.append(summary, body);
+    feed.append(block);
+    const start = performance.now();
+    const update = (done = false) => {
+      const seconds = Math.floor((performance.now() - start) / 1000);
+      summary.textContent =
+        (done ? "Рассуждение" : "Думаю…") +
+        " · " +
+        Math.floor(seconds / 60) +
+        ":" +
+        String(seconds % 60).padStart(2, "0");
+    };
+    update();
+    reasoning = { content, body, update, timer: setInterval(update, 1000) };
+  }
+  const { body, content } = reasoning;
+  const bottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+  content.appendData(text);
+  if (bottom) body.scrollTop = body.scrollHeight;
+}
+function finishReasoning() {
+  if (!reasoning) return;
+  clearInterval(reasoning.timer);
+  reasoning.update(true);
+  reasoning = null;
+}
+function endTurn() {
+  finishReasoning();
+  thinking.remove();
+  for (const detail of tools.values()) detail.querySelector(".outcome").textContent = "Прервано";
+  tools.clear();
+  cancelAnimationFrame(paint);
+  paint = 0;
+  busy = false;
 }
 
 let launching = false,
@@ -244,7 +393,8 @@ let launching = false,
   active = false,
   ready = false,
   busy = false,
-  pending = false,
+  pending = null,
+  requestId = 0,
   following = true;
 let stream = null,
   attachment = null,
@@ -276,7 +426,7 @@ function setStatus(text, phase) {
   status.dataset.phase = phase;
 }
 function refresh() {
-  const running = busy || pending;
+  const running = busy || !!pending;
   const name = running ? "stop" : "send";
   if (send.dataset.icon !== name) {
     action(send, name, running ? "Остановить ответ (Esc)" : "Отправить");
@@ -284,19 +434,22 @@ function refresh() {
     send.classList.toggle("stop", running);
   }
   send.disabled = running ? !busy : !ready || (!input.value.trim() && !attachment);
-  input.readOnly = launching && !!session;
+  input.readOnly = !!pending || (launching && !!session);
   $("#attach").disabled = input.readOnly;
+  $("#file button").disabled = input.readOnly;
   const switchingDisabled = running || launching || !comm;
   $("#new").disabled = switchingDisabled;
   $("#commands").disabled = running || !ready;
   $("#history").disabled = switchingDisabled;
-  if (running) setStatus("Генерация", "busy");
+  if (busy) setStatus("Генерация", "busy");
+  else if (pending) setStatus("Отправка…", "loading");
   else if (ready) setStatus("На связи", "ready");
 }
-function context(percent) {
-  usage = Number.isFinite(percent) ? Math.round(percent) : null;
-  $("#context span").style.setProperty("--used", Math.min(100, usage || 0) + "%");
-  $("#context b").textContent = (usage === null ? "" : usage + "% из ") + contextSize / 1024 + "K";
+function context(tokens) {
+  usage = Number.isFinite(tokens) ? tokens : null;
+  $("#context span").style.setProperty("--used", Math.min(100, ((usage || 0) * 100) / contextSize) + "%");
+  $("#context b").textContent =
+    (usage === null ? "" : usage.toLocaleString("ru-RU") + " / ") + contextSize / 1024 + "K";
 }
 function answer() {
   const el = node("article", "answer"),
@@ -305,7 +458,9 @@ function answer() {
   const body = node("div", "text");
   el.append(title, body);
   feed.append(el);
-  return { el, body, text: "" };
+  const tail = node("div", "tail");
+  body.append(tail);
+  return { el, body, tail, offset: 0, text: "" };
 }
 function row(item) {
   showFeed();
@@ -325,23 +480,12 @@ function row(item) {
   } else if (item.role === "assistant") {
     const a = stream || answer();
     stream = null;
-    markdown(a.body, item.text);
+    markdown(a, item.text.replace(/\r\n?/g, "\n"), true);
     if (item.error) a.el.append(node("div", "notice fail", item.error));
     if (item.aborted) a.el.append(node("div", "notice", "Ответ остановлен"));
     if (item.text) a.el.append(copyButton(item.text, "Копировать"));
   } else if (item.role === "toolResult") {
-    const names = {
-      read: "Чтение файла",
-      write: "Запись файла",
-      edit: "Правка файла",
-      bash: "Команда bash",
-    };
-    const detail = node("details", item.failed ? "fail" : "");
-    detail.append(
-      node("summary", "", (names[item.name] || item.name) + (item.failed ? " · ошибка" : " · готово")),
-      node("pre", "", item.text),
-    );
-    feed.append(detail);
+    toolCard(item);
   } else feed.append(node("div", "notice", item.text));
 }
 function wait(label) {
@@ -351,6 +495,7 @@ function wait(label) {
 }
 function loadSession(event) {
   if (session && session !== event.session) {
+    drafts.set(session, { text: input.value, file: attachment });
     const saved = drafts.get(event.session);
     edit(saved?.text || "");
     attach(saved?.file);
@@ -360,8 +505,9 @@ function loadSession(event) {
   ready = true;
   session = event.session;
   feed.replaceChildren();
-  sent = stream = null;
-  busy = pending = false;
+  endTurn();
+  acknowledge();
+  stream = null;
   feed.hidden = true;
   $("#welcome").hidden = false;
   event.rows.forEach(row);
@@ -373,11 +519,11 @@ let paint = 0;
 function appendDelta(text) {
   thinking.remove();
   if (!stream) stream = answer();
-  stream.text += text;
+  stream.text += text.replace(/\r\n?/g, "\n");
   if (paint) return;
   paint = requestAnimationFrame(() => {
     paint = 0;
-    if (stream) markdown(stream.body, stream.text);
+    if (stream) markdown(stream, stream.text);
     follow();
   });
 }
@@ -388,49 +534,60 @@ function chat(e) {
       loadSession(e);
       break;
     case "busy":
+      if (pending && e.id === pending.id) acknowledge();
       busy = true;
       hidePanel();
       wait("Думаю…");
       break;
     case "tool":
-      wait("Выполняю " + e.name + "…");
+      finishReasoning();
+      thinking.remove();
+      toolCard(e);
+      break;
+    case "thinking_delta":
+      reason(e.text);
+      break;
+    case "thinking_end":
+      finishReasoning();
       break;
     case "delta":
+      finishReasoning();
       appendDelta(e.text);
       return;
     case "message":
+      finishReasoning();
       thinking.remove();
       row(e.row);
       if (e.row.role === "user") {
-        sent = null;
-        pending = false;
+        if (pending?.prompt === e.row.text) acknowledge();
         busy = true;
         wait("Думаю…");
         follow(true);
       } else if (e.row.role === "toolResult") wait("Думаю…");
       break;
     case "idle":
-      thinking.remove();
+      endTurn();
       if (stream) row({ role: "assistant", text: stream.text, aborted: e.aborted });
       if (e.aborted && !feed.lastElementChild?.querySelector(".notice"))
         feed.append(node("div", "notice", "Ответ остановлен"));
-      busy = pending = false;
       context(e.usage);
       break;
     case "missing":
+      clearTimeout(timer);
       launching = false;
       ready = true;
       notify("Не удалось открыть этот чат");
       break;
     case "rejected":
+      if (!pending || e.id !== pending.id) return;
       recover();
       notify("Подождите, пока Pi закончит ответ");
       break;
     case "exit":
       recover();
       clearTimeout(timer);
-      launching = ready = busy = pending = false;
-      thinking.remove();
+      launching = ready = false;
+      endTurn();
       setStatus("Pi завершён · откройте новый чат", "error");
       break;
   }
@@ -469,6 +626,7 @@ let resizeTimer,
 const dims = () => ({ cols: term.cols, rows: term.rows });
 function resize() {
   if (destroyed) return;
+  if (app.classList.contains("split") && !$("#split").offsetWidth) return terminal(false);
   fit.fit();
   app.style.setProperty("--offset", $("footer").offsetHeight + 5 + "px");
   clearTimeout(resizeTimer);
@@ -478,9 +636,11 @@ function resize() {
 const observer = new ResizeObserver(resize);
 observer.observe(stage);
 observer.observe($("footer"));
-function terminal(on) {
+function terminal(on, split = false) {
   active = on;
-  stage.inert = !on;
+  app.classList.toggle("split", split);
+  $("#split").setAttribute("aria-pressed", String(split));
+  stage.inert = !on && !split;
   $("main").inert = on;
   app.classList.toggle("console", on);
   action($("#terminal"), on ? "chat" : "terminal", on ? "Вернуться в чат" : "Терминал Pi");
@@ -489,12 +649,14 @@ function terminal(on) {
   if (on) term.focus();
   else input.focus();
 }
+$("#split").onclick = () => terminal(false, !app.classList.contains("split"));
 $("#terminal").onclick = () => terminal(!active);
 $("#expand").onclick = () => {
   const large = host.classList.toggle("expanded");
   (large ? document.body : anchor).append(host);
+  $("#expand").setAttribute("aria-pressed", String(large));
   action($("#expand"), large ? "collapse" : "expand", large ? "Свернуть" : "На весь экран");
-  terminal(active);
+  terminal(active, app.classList.contains("split"));
 };
 term.onData((d) => {
   if (comm) comm.send({ t: "i", d });
@@ -545,13 +707,23 @@ function outside(e) {
 document.addEventListener("pointerdown", outside, true);
 function listChats() {
   const target = $("#items"),
-    query = $("#search").value.toLowerCase();
+    query = $("#search").value.trim().toLowerCase();
   target.replaceChildren();
-  for (const item of history.filter((i) => i.title.toLowerCase().includes(query))) {
+  for (const item of history.filter((i) => (i.title + " " + i.id).toLowerCase().includes(query))) {
     const b = node("button", "session");
     b.append(
       node("span", "", item.title || "Без названия"),
-      node("small", "", new Date(item.time).toLocaleDateString("ru", { day: "numeric", month: "short" })),
+      node(
+        "small",
+        "",
+        (item.id === session ? "Сейчас · " : "") +
+          new Date(item.time).toLocaleString("ru", {
+            day: "numeric",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+      ),
     );
     b.title = item.title;
     b.setAttribute("aria-pressed", String(item.id === session));
@@ -568,11 +740,25 @@ $("#history").onclick = () => {
   comm.send({ t: "history" });
 };
 $("#search").oninput = listChats;
+panel.onkeydown = (event) => {
+  if (panelButton !== $("#history")) return;
+  const items = [...panel.querySelectorAll(".session")];
+  const index = items.indexOf(shadow.activeElement);
+  if (event.key === "Enter" && index < 0 && shadow.activeElement === $("#search")) items[0]?.click();
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const next = index + (event.key === "ArrowDown" ? 1 : -1);
+    (items[next] || $("#search")).focus();
+  }
+};
 $("#context").onclick = () => {
   if (!showPanel($("#context"), "Сеанс Pi")) return;
   for (const text of [
     "Muse Glimmer 1.5 · 30B INT4",
-    "Контекст: " + (usage == null ? "" : usage + "% из ") + contextSize.toLocaleString("ru-RU") + " токенов",
+    "Контекст: " +
+      (usage == null ? "" : usage.toLocaleString("ru-RU") + " / ") +
+      contextSize.toLocaleString("ru-RU") +
+      " токенов",
     "Oppi · bash, read, edit, write",
     "Связь: " + (transport || "подключение") + (rtt ? " · " + rtt : ""),
   ]) {
@@ -601,7 +787,7 @@ function command(text) {
   comm.send({ t: "submit", d: text });
 }
 function starting() {
-  ready = busy = pending = false;
+  ready = busy = false;
   launching = true;
   refresh();
   setStatus("Запускаю Pi…", "loading");
@@ -618,7 +804,6 @@ function restart(key) {
   if (!comm || busy || pending || launching) return;
   hidePanel();
   if (!ready || !key || history.find((item) => item.key === key)?.id !== session) {
-    drafts.set(session, { text: input.value, file: attachment });
     historyIndex = -1;
     starting();
     term.reset();
@@ -636,6 +821,7 @@ function attach(file) {
 $("#attach").onclick = () => $("#upload").click();
 $("#file button").onclick = () => attach(null);
 $("#upload").onchange = async (e) => {
+  const selectedIn = session;
   const file = e.target.files[0];
   if (!file) return;
   e.target.value = "";
@@ -643,6 +829,7 @@ $("#upload").onchange = async (e) => {
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
     if (!text.trim() || text.includes("\0")) throw Error();
+    if (pending || launching || selectedIn !== session) return;
     attach({ name: file.name, text });
     input.focus();
   } catch {
@@ -650,17 +837,21 @@ $("#upload").onchange = async (e) => {
   }
 };
 
-let sent = null,
-  historyIndex = -1,
+let historyIndex = -1,
   draft = "";
+function acknowledge() {
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending = null;
+}
 function recover() {
-  if (!pending || !sent) return;
+  if (!pending) return;
+  const { text, file } = pending;
+  acknowledge();
   if (!input.value && !attachment) {
-    edit(sent.text);
-    attach(sent.file);
+    edit(text);
+    attach(file);
   }
-  pending = false;
-  sent = null;
 }
 function edit(text) {
   if (input.value !== text) input.value = text;
@@ -674,6 +865,7 @@ input.oninput = () => {
 };
 for (const button of shadow.querySelectorAll("[data-prompt]")) {
   button.onclick = () => {
+    if (input.readOnly) return;
     edit(input.value + button.dataset.prompt.replace("\\n", "\n"));
     input.focus();
   };
@@ -695,25 +887,33 @@ function submit() {
     edit("");
     return;
   }
-  sent = { text: content, file: attachment };
-  pending = true;
+  const id = ++requestId;
+  pending = {
+    id,
+    prompt: text,
+    text: content,
+    file: attachment,
+    timer: setTimeout(() => {
+      if (pending?.id !== id) return;
+      recover();
+      refresh();
+      notify("Нет подтверждения. Проверьте терминал Pi");
+    }, PROMPT_TIMEOUT_MS),
+  };
   historyIndex = -1;
-  comm.send({ t: "prompt", d: text });
   edit("");
   attach(null);
   follow(true);
   input.focus();
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    if (!pending) return;
-    recover();
-    refresh();
-    notify("Нет подтверждения. Проверьте терминал Pi");
-  }, PROMPT_TIMEOUT_MS);
+  try {
+    comm.send({ t: "prompt", d: text, id });
+  } catch {
+    disconnected();
+  }
 }
 send.onclick = () => (busy ? interrupt() : submit());
 input.onkeydown = (e) => {
-  if (e.isComposing) return;
+  if (e.isComposing || input.readOnly) return;
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     submit();
@@ -751,17 +951,24 @@ for (const name of ["keydown", "keyup", "keypress"]) {
     }
   });
 }
+let unwatch;
 function disconnected() {
+  if (destroyed) return;
+  unwatch?.();
+  unwatch = null;
+  $("#reconnect").hidden = false;
+  transport = rtt = "";
   recover();
-  launching = ready = busy = pending = false;
+  launching = ready = false;
+  endTurn();
   comm = null;
+  hidePanel();
   clearTimeout(timer);
-  thinking.remove();
   setStatus("Нет связи с ядром Jupyter", "error");
   refresh();
 }
 function receiveFrame(msg) {
-  if (destroyed) return;
+  if (destroyed || !comm) return;
   const d = msg.content?.data || {};
   switch (d.t) {
     case "o":
@@ -791,39 +998,53 @@ function receiveFrame(msg) {
 }
 
 function connect() {
-  const { kernel, via } = findLiveKernel();
-  if (!kernel) {
+  const { kernel, via } = findLiveKernel(anchor);
+  if (!kernel || kernel.connectionStatus === "disconnected" || kernel.status === "dead") {
     disconnected();
     return;
   }
   starting();
-  comm = kernel.createComm(targetName);
-  comm.onClose = disconnected;
-  comm.onMsg = receiveFrame;
+  $("#reconnect").hidden = true;
+  unwatch = watchConnection(kernel, disconnected);
+  const channel = kernel.createComm(targetName);
+  comm = channel;
+  channel.onClose = () => {
+    if (comm === channel) disconnected();
+  };
+  channel.onMsg = (msg) => {
+    if (comm === channel) receiveFrame(msg);
+  };
   comm.open({ uid, ...dims(), info: { via, kernel_name: kernel.name || "" } });
 }
 function cleanup() {
   if (destroyed) return;
   destroyed = true;
+  unwatch?.();
+  endTurn();
+  acknowledge();
   observer.disconnect();
   removal.disconnect();
   document.removeEventListener("pointerdown", outside, true);
   for (const t of [timer, resizeTimer, toastTimer, ackTimer]) clearTimeout(t);
-  cancelAnimationFrame(paint);
-  comm?.close();
+  comm?.close?.();
   term.dispose();
   host.remove();
+  if (window.__KT_V3_CLEANUP__ === cleanup) delete window.__KT_V3_CLEANUP__;
 }
 const removal = new MutationObserver(() => {
   if (!anchor.isConnected) cleanup();
 });
-removal.observe(document.body, { childList: true, subtree: true });
+// Observe just the output's ancestry, never unrelated notebook subtrees.
+for (let el = anchor.parentNode; el; el = el.parentNode) removal.observe(el, { childList: true });
 window.__KT_V3_CLEANUP__?.();
 window.__KT_V3_CLEANUP__ = cleanup;
 context(null);
 resize();
-try {
-  connect();
-} catch {
-  disconnected();
-}
+$("#reconnect").onclick = () => {
+  try {
+    connect();
+  } catch {
+    disconnected();
+  }
+};
+$("#reconnect").onclick();

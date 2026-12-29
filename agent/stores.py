@@ -1,6 +1,7 @@
 """Read-only Model and Runtime stores. Publish the manifest last."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -8,11 +9,13 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .gguf import validate
+from .timings import measure
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_MANIFEST = "model-v2.json"
@@ -53,11 +56,8 @@ HF = "https://huggingface.co"
 
 
 def sha(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(COPY_BUFFER), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def write_json(path: Path, obj: object) -> None:
@@ -136,15 +136,28 @@ def prepare_model(out: Path) -> None:
     write_json(out / MODEL_MANIFEST, WEIGHTS)
 
 
-def locate(root: Path, name: str) -> Path:
+def find_stores(root: Path, *, optional_model: bool = False) -> tuple[Path, Path | None]:
+    found = {RUNTIME_MANIFEST: [], MODEL_MANIFEST: []}
+    for folder, _, files in os.walk(root):
+        for name in found.keys() & files:
+            found[name].append(Path(folder) / name)
+    for name, matches in found.items():
+        if len(matches) != 1 and not (optional_model and name == MODEL_MANIFEST and not matches):
+            raise ValueError(f"Expected one {name} under {root}, found {len(matches)}")
+    return found[RUNTIME_MANIFEST][0], next(iter(found[MODEL_MANIFEST]), None)
+
+
+def _manifest(root: Path, name: str) -> Path:
+    if root.name == name and root.is_file():
+        return root
     matches = list(root.rglob(name))
     if len(matches) != 1:
         raise ValueError(f"Expected one {name} under {root}, found {len(matches)}")
     return matches[0]
 
 
-def models(root: Path) -> dict[str, Path]:
-    manifest = locate(root, MODEL_MANIFEST)
+def models(root: Path, times: dict | None = None) -> dict[str, Path]:
+    manifest = _manifest(root, MODEL_MANIFEST)
     specs = json.loads(manifest.read_text())
     if "draft" not in specs:
         raise ValueError("DFlash-2 requires a compatible draft GGUF in Model Store")
@@ -152,17 +165,18 @@ def models(root: Path) -> dict[str, Path]:
     for role, spec in WEIGHTS.items():
         if spec != specs.get(role):
             raise ValueError(f"Unexpected {role} revision or digest")
-        name = spec["filename"]
-        file = manifest.parent / name
-        with file.open("rb") as f:
-            if (
-                f.read(4) != b"GGUF"
-                or file.stat().st_size != spec["size"]
-                or sha(file) != spec["sha256"]
-            ):
-                raise ValueError(f"Corrupt {name}")
+        file = manifest.parent / spec["filename"]
+        if file.stat().st_size != spec["size"]:
+            raise ValueError(f"Wrong size: {file.name}")
         paths[role] = file
-    validate(paths)
+
+    times = times if times is not None else {}
+    with measure(times, "weights_sha256"):
+        for role, file in paths.items():
+            if sha(file) != WEIGHTS[role]["sha256"]:
+                raise ValueError(f"Corrupt {file.name}")
+    with measure(times, "gguf_metadata"):
+        validate(paths)
     return paths
 
 
@@ -231,15 +245,37 @@ def prepare_runtime(out: Path) -> None:
 
 
 def unpack_runtime(root: Path, dest: Path) -> Path:
-    manifest = locate(root, RUNTIME_MANIFEST)
+    manifest = _manifest(root, RUNTIME_MANIFEST)
     info = json.loads(manifest.read_text())
     if info["locks"] != locks():
         raise ValueError("Runtime lock changed. Rebuild Runtime Store.")
     dest.mkdir(parents=True, exist_ok=False)
-    for name, digest in {**ARCHIVES, "pi.tgz": info["files"]["pi.tgz"]}.items():
-        file = manifest.parent / name
-        if sha(file) != digest:
+
+    def extract(name: str, digest: str) -> None:
+        # Keep verified bytes until extraction to avoid a second pass over Kaggle Input.
+        archive = manifest.parent / name
+        if archive.stat().st_size > 640 << 20:
+            raise ValueError(f"Unexpected Runtime archive size: {name}")
+        data = archive.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Runtime digest mismatch: {name}")
-        with tarfile.open(file) as tf:
+        with tarfile.open(fileobj=io.BytesIO(data), copybufsize=1 << 20) as tf:
+            if name == NODE_FILE:
+                # node is near the start of the xz stream. npm is only used during preparation.
+                for member in tf:
+                    if member.name == f"node-{NODE}-linux-x64/bin/node" and member.isfile():
+                        tf.extract(member, dest, filter="data")
+                        return
+                raise ValueError("Missing Node binary")
             tf.extractall(dest, filter="data")
-    return locate(dest, "llama-server")
+
+    # The pinned archives have disjoint roots. Extract the user-built archive separately.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(extract, name, ARCHIVES[name]) for name in reversed(ARCHIVES)]
+        for job in jobs:
+            job.result()
+    extract("pi.tgz", info["files"]["pi.tgz"])
+    binary = dest / f"llama-{BUILD}" / "llama-server"
+    if not binary.is_file():
+        raise ValueError("Missing llama-server")
+    return binary

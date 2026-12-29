@@ -6,3 +6,4 @@ assets/*.gif binary linguist-generated
 vendor/** linguist-vendored
 vendor/oppi/extension/oppi.ts text eol=lf
 package.json text eol=lf
+agent/ui/widget.js linguist-generated

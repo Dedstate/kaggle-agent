@@ -4,11 +4,13 @@
     <div class="actions">
       <button id="new" title="Новый чат" data-icon="plus"><span>Новый чат</span></button>
       <button id="history" title="История чатов" data-icon="history" aria-expanded="false"></button>
+      <button id="split" title="Чат и терминал рядом" data-icon="split" aria-pressed="false"></button>
       <button id="terminal" title="Терминал Pi" data-icon="terminal" aria-pressed="false"></button>
       <i></i>
       <button id="expand" title="На весь экран" data-icon="expand"></button>
     </div>
   </header>
+  <button id="reconnect" hidden>Нет связи с ядром Jupyter · Подключиться снова</button>
   <div id="body">
     <main>
       <div id="scroll" tabindex="0">
@@ -70,9 +72,7 @@
     <div id="stage" inert></div>
   </div>
   <div id="panel" hidden>
-    <div class="panel-top">
-      <strong>История чатов</strong><button title="Закрыть" data-icon="x"></button>
-    </div>
+    <div class="panel-top"><strong>История чатов</strong><button title="Закрыть" data-icon="x"></button></div>
     <input id="search" type="search" autocomplete="off" placeholder="Найти чат" aria-label="Найти чат" />
     <div id="items"></div>
   </div>

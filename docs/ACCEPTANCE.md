@@ -8,7 +8,7 @@ Start on CPU to check the notebook, Pi, Oppi, and the browser interface. The [Ka
 
 The [source notebook](../notebooks/Kaggle_Launcher.ipynb) fetches code from GitHub at startup. Leave `REF = "main"` to follow the current branch or set it to a full commit SHA to pin a revision.
 
-For offline sessions, sign in to GitHub, open a successful [CPU checks run on main](https://github.com/Dedstate/kaggle-agent/actions/workflows/ci.yml?query=branch%3Amain), and download **Kaggle_Launcher** under **Artifacts**. Extract the notebook and keep `REF = "embedded"`. You still need Internet access to prepare both stores.
+For offline sessions, download [Kaggle_Launcher.ipynb](https://github.com/Dedstate/kaggle-agent/releases/latest/download/Kaggle_Launcher.ipynb) and keep `REF = "embedded"`. You still need Internet access to prepare both stores.
 
 To build the same notebook locally, run this command from the root of a clean checkout at the desired revision.
 
@@ -26,9 +26,13 @@ Use Linux x86-64, Python 3.12, and Node.js 22.22.2. Run the following commands f
 python -m pip install 'ipython>=8,<10'
 npm ci --ignore-scripts --no-audit --no-fund
 npm ci --prefix agent/ui --ignore-scripts --no-audit --no-fund
+npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
+node scripts/build.mjs --check
 test -x node_modules/.bin/pi
 python -m unittest discover -s tests -v
 ```
+
+After editing the widget, run `node scripts/build.mjs` and commit the regenerated `agent/ui/widget.js`. The separate scripts lockfile pins esbuild for maintainers. Both notebook modes load the same checked-in widget offline.
 
 Check the summary for skipped tests. The integration tests need the Pi executable. The suite verifies the upstream Oppi extension and both files from its `lock/` directory, runs Pi against a local model stub, and checks the pseudoterminal, ZIP round trip, and embedded notebook files.
 
@@ -48,9 +52,11 @@ Use a private notebook with **Kaggle Secrets disabled**. Follow the [quick start
 
 - [ ] **Check the inputs on CPU.** Attach exactly one output containing `runtime-v3.json` and one containing `model-v2.json`. Run `doctor`. Confirm the llama-server version, `Pi 1.2.0 + Oppi READY`, and paths to both verified GGUF files.
 - [ ] **Check the server on two T4s.** Select **2 × T4** and start `chat`. Record the Launcher revision, driver version, and available VRAM on each GPU. Compare `/kaggle/working/llama.log` with the [run profile](BASELINES.md#pinned-configuration). Confirm both models loaded, both GPUs are in use, and the server reports 256K context, F16 KV cache, and DFlash-2.
+- [ ] **Measure the first turn.** Run the same prompt on three fresh sessions per revision. Record [startup phases](BASELINES.md#measuring-a-real-kaggle-session) from `session.timings()`, peak VRAM per GPU, prefill and decode rates, draft tokens proposed and accepted, and any OOM or fallback. Check long-context generation separately at the target 256K configuration.
 - [ ] **Run a tool.** Ask the agent to create and run `scores.py` to print the mean of 84, 91, and 95. Expand the Bash output and check that the result is 90.
 - [ ] **Switch views.** Open the terminal, then press <kbd>Alt</kbd> + <kbd>I</kbd> to return to chat. Confirm that the same conversation is visible.
 - [ ] **Check session controls.** Interrupt a response, start a new chat, and reopen the previous conversation from history. After output stops, inspect `session.term.get_stats()` for frame acknowledgments and an empty send queue.
+- [ ] **Exercise the Kaggle interface.** Verify live reasoning, an edit diff and a single conversation in split view. Interrupt startup after import, rerun with the same settings, and check local edits. Disconnect and reconnect the notebook client. Check the warning, session identity and absence of duplicate prompts.
 - [ ] **Restore the project.** Set `FINISH = True`, run the last cell, download the ZIP, and stop the session. In a fresh session, [restore the ZIP](ARCHITECTURE.md#save-and-resume) and check for both `scores.py` and the conversation.
 
 ## Release workflow
