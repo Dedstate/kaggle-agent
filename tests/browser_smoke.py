@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         term.show()
         html = display.call_args.args[0].data
     b = pw.chromium.launch(executable_path=shutil.which("chromium"))
-    page = b.new_page(viewport={"width": 1050, "height": 890})
+    page = b.new_page(viewport={"width": 1280, "height": 844})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.evaluate("""() => {
@@ -92,14 +92,24 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         ui(".reasoning summary").click()
         assert "plan step 0" in ui(".reasoning pre").inner_text()
         ui(".reasoning summary").click()
-        ui(".tool summary").click()
-        assert "answer.py" in ui(".tool .arguments").inner_text()
+        ui(".tool > summary").click()
+        assert ui(".tool .result").is_visible()
         assert "Wrote answer.py" in ui(".tool .result").inner_text()
+        assert ui(".tool .arguments").is_hidden()
+        ui(".tool .params summary").click()
+        assert ui(".tool .arguments").is_visible()
+        assert "answer.py" in ui(".tool .arguments").inner_text()
         assert ui("#context b").inner_text().endswith(" / 256K")
         ui("#split").click()
         assert ui("#stage").is_visible() and ui("#composer").is_visible()
         assert ui("main").bounding_box()["width"] < ui("#body").bounding_box()["width"]
-        ui("#split").click()
+        assert ui(".pane-title:visible").count() == 2
+        ui("#stage .xterm-helper-textarea").focus()
+        assert ui(".terminal-pane:focus-within").count() == 1
+        page.set_viewport_size({"width": 900, "height": 844})
+        ui('#split[aria-pressed="false"]').wait_for(state="attached")
+        assert ui("#split").is_hidden() and ui("#stage").is_hidden()
+        assert field.evaluate("el => el.matches(':focus')")
         ui("#terminal").click()
         assert ui("#stage").is_visible()
         ui("#terminal").click()
@@ -110,6 +120,11 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         assert not field.input_value()
         ui("#history").click()
         until(lambda: ui(".session").count())
+        ui("#search").press("Escape")
+        assert ui("#panel").is_hidden()
+        assert ui("#history").evaluate("el => el.matches(':focus')")
+        ui("#history").click()
+        until(lambda: ui(".session").count())
         ui("#search").fill("Тест поиска")
         assert not ui(".session").count()
         ui("#search").fill("сколько")
@@ -117,7 +132,7 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         page.keyboard.press("Enter")
         until(connected)
         assert field.input_value() == "Черновик"
-        assert "answer.py" in ui(".tool summary").inner_text()
+        assert "answer.py" in ui(".tool > summary").inner_text()
         assert ui(".snippet pre").inner_text() == "print(346)"
         ui("#expand").click()
         page.set_viewport_size({"width": 390, "height": 844})
@@ -172,6 +187,7 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
             return schedule(fn, delay, ...args);
           };
           comm.send = d => {
+            if (d.t === "abort") window.chatAborted = true;
             if (d.t === "prompt") {
               window.requestId = d.id;
               pushEvent({kind:"busy",id:d.id});
@@ -196,17 +212,37 @@ with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         assert "0:01" in ui(".reasoning summary").last.inner_text()
         event("thinking_end")
         assert "Рассуждение" in ui(".reasoning summary").last.inner_text()
-        event("tool", id="edit", name="edit", args="a.py", subject="a.py")
+        path = "src/" + "long_path/" * 9 + "a.py"
+        event("tool", id="edit", name="edit", args=path, subject=path)
         card = ui(".tool").last
-        card.locator("summary").click()
+        assert card.locator("strong").evaluate(
+            "el => el.clientHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))"
+        )
+        card.locator(":scope > summary").click()
         assert "В работе" in card.inner_text()
         event(
             "message",
-            row=dict(role="toolResult", id="edit", name="edit", text="Edit\n-1 old\n+1 new"),
+            row=dict(
+                role="toolResult",
+                id="edit",
+                name="edit",
+                text=f"Edited {path} (1 replacement). Changed lines (- old, + new):\n-1 old\n+1 new",
+            ),
         )
+        assert "Changed lines" not in card.locator(".result").inner_text()
         assert card.locator(".added").inner_text().strip() == "+1 new"
         assert card.locator(".removed").inner_text().strip() == "-1 old"
         assert "Готово" in card.inner_text()
+        assert (
+            card.locator(".outcome svg").evaluate("el => getComputedStyle(el).transform") == "none"
+        )
+        assert card.evaluate("el => el.scrollWidth === el.clientWidth")
+        page.set_viewport_size({"width": 1280, "height": 844})
+        ui("#split").click()
+        ui("#stage .xterm-helper-textarea").press("Escape")
+        assert not page.evaluate("window.chatAborted")
+        assert ui("#split").get_attribute("aria-pressed") == "true"
+        ui("#split").click()
         first = "Stable **block**.\n\n```python\nprint(12)\n\n"
         event("delta", text=first)
         stable = ui(".answer").last.locator("p")

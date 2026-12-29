@@ -55,6 +55,12 @@ const send = $("#send"),
   stage = $("#stage"),
   panel = $("#panel");
 const paths = {
+  chevron: "M9 5l7 7-7 7",
+  check: "M4 12l5 5L20 6",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6",
+  edit: "M4 16 16 4q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4",
+  file: "M6 3h8l5 5v13H5V3zM14 3v6h5M9 13h6M9 17h4",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2",
   plus: "M12 5v14M5 12h14",
   x: "M6 6l12 12M6 18L18 6",
   history: "M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
@@ -92,9 +98,9 @@ function action(button, name, label) {
   button.setAttribute("aria-label", label);
   button.replaceChildren(icon(name));
 }
-for (const button of shadow.querySelectorAll("[data-icon]")) {
-  button.prepend(icon(button.dataset.icon));
-  if (button.title) button.setAttribute("aria-label", button.title);
+for (const el of shadow.querySelectorAll("[data-icon]")) {
+  el.prepend(icon(el.dataset.icon));
+  if (el.title) el.setAttribute("aria-label", el.title);
 }
 function node(tag, cls, text) {
   const el = document.createElement(tag);
@@ -118,7 +124,7 @@ function mark(size) {
   ).join("");
   return svg;
 }
-$(".mark").append(mark(30));
+$(".mark").append(mark(26));
 const waves = [];
 for (let i = 0; i < 54; i++) {
   const t = i / 53;
@@ -311,13 +317,24 @@ function toolCard(item) {
   if (!detail) {
     detail = node("details", "tool");
     const header = node("summary");
+    const subject = node("code", "", item.subject);
+    subject.title = item.subject || "";
+    const symbol = { bash: "terminal", edit: "edit", write: "file", read: "file" }[item.name];
     header.append(
+      icon(symbol || "code", 16),
       node("strong", "", toolNames[item.name] || item.name),
-      node("code", "", item.subject),
+      subject,
       node("span", "outcome"),
+      icon("chevron", 14),
     );
     detail.append(header);
-    if (item.args) detail.append(node("pre", "arguments", item.args));
+    if (item.args) {
+      const params = node("details", "params");
+      const label = node("summary", "", "Аргументы");
+      label.prepend(icon("chevron", 13));
+      params.append(label, node("pre", "arguments", item.args));
+      detail.append(params);
+    }
     feed.append(detail);
   }
   const outcome = detail.querySelector(".outcome");
@@ -329,9 +346,14 @@ function toolCard(item) {
   tools.delete(item.id);
   detail.classList.add(item.failed ? "fail" : "done");
   outcome.textContent = item.failed ? "Ошибка" : "Готово";
+  outcome.prepend(icon(item.failed ? "x" : "check", 14));
   const result = node("pre", "result");
   if (item.name === "edit" && !item.failed) {
     const lines = item.text.split("\n");
+    // Oppi includes a prose heading before its numbered diff.
+    if (lines.length > 1 && /^Edited .+ Changed lines \(- old, \+ new\):$/.test(lines[0])) {
+      result.title = lines.shift();
+    }
     for (const line of lines.slice(0, 18)) {
       result.append(
         node("span", line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "", line + "\n"),
@@ -339,7 +361,7 @@ function toolCard(item) {
     }
     if (lines.length > 18) result.append("… Продолжение в терминале");
   } else result.textContent = item.text || "Без вывода";
-  detail.append(result);
+  detail.querySelector("summary").after(result);
 }
 
 let reasoning;
@@ -348,6 +370,9 @@ function reason(text) {
   if (!reasoning) {
     const block = node("details", "reasoning");
     const summary = node("summary");
+    const label = node("span", "", "Думаю…");
+    const elapsed = node("span", "elapsed");
+    summary.append(icon("clock", 16), label, elapsed, icon("chevron", 14));
     const body = node("pre");
     const content = document.createTextNode("");
     body.append(content);
@@ -356,12 +381,11 @@ function reason(text) {
     const start = performance.now();
     const update = (done = false) => {
       const seconds = Math.floor((performance.now() - start) / 1000);
-      summary.textContent =
-        (done ? "Рассуждение" : "Думаю…") +
-        " · " +
-        Math.floor(seconds / 60) +
-        ":" +
-        String(seconds % 60).padStart(2, "0");
+      if (done) {
+        label.textContent = "Рассуждение";
+        block.classList.add("complete");
+      }
+      elapsed.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
     };
     update();
     reasoning = { content, body, update, timer: setInterval(update, 1000) };
@@ -454,7 +478,7 @@ function context(tokens) {
 function answer() {
   const el = node("article", "answer"),
     title = node("div", "byline", "Muse Glimmer");
-  title.prepend(mark(21));
+  title.prepend(mark(19));
   const body = node("div", "text");
   el.append(title, body);
   feed.append(el);
@@ -596,13 +620,19 @@ function chat(e) {
 }
 
 const term = new Terminal({
-  cursorBlink: true,
+  cursorBlink: !matchMedia("(prefers-reduced-motion: reduce)").matches,
   fontSize: 14,
-  lineHeight: 1.2,
+  lineHeight: 1.28,
   fontFamily: '"Liberation Mono", monospace',
   theme: {
     background: "#0d1117",
     foreground: "#e8e8ed",
+    red: "#f49a99",
+    green: "#84d7b4",
+    yellow: "#f6ca83",
+    cyan: "#85cbd9",
+    magenta: "#c5afff",
+    blue: "#89baff",
     cursor: "#bdb1ff",
     selectionBackground: "#57516f",
   },
@@ -694,39 +724,38 @@ function showPanel(button, title) {
   button.setAttribute("aria-expanded", "true");
   panel.hidden = false;
   panel.classList.toggle("low", button !== $("#history"));
-  $("#search").hidden = button !== $("#history");
+  $(".search-row").hidden = button !== $("#history");
   $(".panel-top strong").textContent = title;
   $("#items").replaceChildren();
   return true;
 }
-$(".panel-top button").onclick = hidePanel;
+$(".panel-top button").onclick = () => {
+  panelButton?.focus();
+  hidePanel();
+};
 function outside(e) {
   if (!panel.hidden && !e.composedPath().includes(panel) && !e.composedPath().includes(panelButton))
     hidePanel();
 }
 document.addEventListener("pointerdown", outside, true);
+const sessionTime = new Intl.DateTimeFormat("ru", {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 function listChats() {
   const target = $("#items"),
     query = $("#search").value.trim().toLowerCase();
   target.replaceChildren();
   for (const item of history.filter((i) => (i.title + " " + i.id).toLowerCase().includes(query))) {
     const b = node("button", "session");
-    b.append(
-      node("span", "", item.title || "Без названия"),
-      node(
-        "small",
-        "",
-        (item.id === session ? "Сейчас · " : "") +
-          new Date(item.time).toLocaleString("ru", {
-            day: "numeric",
-            month: "short",
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-      ),
-    );
+    const current = item.id === session;
+    const meta = node("small", "", sessionTime.format(item.time));
+    if (current) meta.prepend(node("strong", "", "Текущий"));
+    b.append(icon(current ? "check" : "chat", 16), node("span", "", item.title || "Без названия"), meta);
     b.title = item.title;
-    b.setAttribute("aria-pressed", String(item.id === session));
+    b.setAttribute("aria-pressed", String(current));
     b.onclick = () => restart(item.key);
     target.append(b);
   }
@@ -737,6 +766,7 @@ $("#history").onclick = () => {
   if (!comm || !showPanel($("#history"), "История чатов")) return;
   $("#search").value = "";
   $("#search").focus();
+  $("#items").append(node("p", "", "Загружаю историю…"));
   comm.send({ t: "history" });
 };
 $("#search").oninput = listChats;
@@ -946,7 +976,8 @@ for (const name of ["keydown", "keyup", "keypress"]) {
       if (!panel.hidden) {
         panelButton?.focus();
         hidePanel();
-      } else if (!active && busy) interrupt();
+      } else if (stage.contains(shadow.activeElement)) return;
+      else if (!active && busy) interrupt();
       else if (!active && host.classList.contains("expanded")) $("#expand").click();
     }
   });

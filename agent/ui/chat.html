@@ -3,16 +3,22 @@
     <div class="brand"><span class="mark"></span>Muse Glimmer <small>1.5</small></div>
     <div class="actions">
       <button id="new" title="Новый чат" data-icon="plus"><span>Новый чат</span></button>
-      <button id="history" title="История чатов" data-icon="history" aria-expanded="false"></button>
+      <button id="history" title="История чатов" data-icon="history" aria-expanded="false">
+        <span>История</span>
+      </button>
+      <i></i>
       <button id="split" title="Чат и терминал рядом" data-icon="split" aria-pressed="false"></button>
       <button id="terminal" title="Терминал Pi" data-icon="terminal" aria-pressed="false"></button>
       <i></i>
       <button id="expand" title="На весь экран" data-icon="expand"></button>
     </div>
   </header>
-  <button id="reconnect" hidden>Нет связи с ядром Jupyter · Подключиться снова</button>
+  <button id="reconnect" hidden>
+    <span>Нет связи с ядром Jupyter</span><strong>Подключиться снова</strong>
+  </button>
   <div id="body">
     <main>
+      <div class="pane-title" data-icon="chat">Чат</div>
       <div id="scroll" tabindex="0">
         <section id="welcome">
           <div class="art" aria-hidden="true"></div>
@@ -69,11 +75,24 @@
         </div>
       </footer>
     </main>
-    <div id="stage" inert></div>
+    <div class="terminal-pane">
+      <div class="pane-title" data-icon="terminal">Терминал Pi <small>Alt + I · Вернуться в чат</small></div>
+      <div id="stage" inert></div>
+    </div>
   </div>
-  <div id="panel" hidden>
-    <div class="panel-top"><strong>История чатов</strong><button title="Закрыть" data-icon="x"></button></div>
-    <input id="search" type="search" autocomplete="off" placeholder="Найти чат" aria-label="Найти чат" />
+  <div id="panel" role="region" aria-labelledby="panel-title" hidden>
+    <div class="panel-top">
+      <strong id="panel-title">История чатов</strong><button title="Закрыть" data-icon="x"></button>
+    </div>
+    <div class="search-row" data-icon="search">
+      <input
+        id="search"
+        type="search"
+        autocomplete="off"
+        placeholder="Поиск по названию или ID"
+        aria-label="Найти чат"
+      />
+    </div>
     <div id="items"></div>
   </div>
   <div id="toast" role="status" hidden></div>
