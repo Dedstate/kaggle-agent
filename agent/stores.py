@@ -35,6 +35,20 @@ ARCHIVES = {
     "llama-b13735-bin-ubuntu-cuda-12.8-x64.tar.gz": "bd4ce2622f04f70830666ab950cafa612f95a48563fa98e449fd491fb0dee8f3",
     "cudart-llama-b13735-bin-ubuntu-cuda-12.8-x64.tar.gz": "a1c0c77693bef84a9fba2ca7accec1a8998381a1a02622f18657be0bca5dc351",
 }
+# Static x86-64 Linux builds from the upstream projects. Keep separate from
+# server archives so they are prepared and loaded on the agent side.
+SEARCH_TOOLS = {
+    "fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz": (
+        "fd", "https://github.com/sharkdp/fd/releases/download/v10.5.2",
+        "7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694",
+        ("LICENSE-APACHE", "LICENSE-MIT"),
+    ),
+    "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz": (
+        "rg", "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0",
+        "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+        ("LICENSE-MIT", "UNLICENSE", "COPYING"),
+    ),
+}
 REPOSITORY = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 REVISION = "916bf4e6737f6e99751310a7d4c569f21da516aa"
 WEIGHTS = {
@@ -289,12 +303,18 @@ def prepare_runtime(out: Path) -> None:
             else f"https://github.com/ggml-org/llama.cpp/releases/download/{BUILD}"
         )
         download(f"{base}/{name}", out / name, digest)
+    for name, (_, base, digest, _) in SEARCH_TOOLS.items():
+        download(f"{base}/{name}", out / name, digest)
     _pack_dependencies(out)
     write_json(
         out / RUNTIME_MANIFEST,
         {
             "locks": locks(),
-            "files": {**ARCHIVES, "pi.tgz": sha(out / "pi.tgz")},
+            "files": {
+                **ARCHIVES,
+                **{name: spec[2] for name, spec in SEARCH_TOOLS.items()},
+                "pi.tgz": sha(out / "pi.tgz"),
+            },
         },
     )
 
@@ -310,6 +330,12 @@ class Runtime:
         if info["locks"] not in (expected, legacy):
             raise ValueError("Runtime lock changed. Rebuild Runtime Store.")
         self.digests = {**ARCHIVES, "pi.tgz": info["files"]["pi.tgz"]}
+        search_digests = {name: spec[2] for name, spec in SEARCH_TOOLS.items()}
+        supplied = {name: info["files"][name] for name in search_digests if name in info["files"]}
+        if supplied and supplied != search_digests:
+            raise ValueError("Search tool manifest changed or is incomplete. Rebuild Runtime Store.")
+        self.digests.update(supplied)
+        self.has_search_tools = bool(supplied)
         self.source, self.dest = manifest.parent, dest
         self.times, self.cancel = times, cancel
         dest.mkdir(parents=True, exist_ok=False)
@@ -335,6 +361,23 @@ class Runtime:
                         return
                 raise ValueError("Missing Node binary")
 
+            if name in SEARCH_TOOLS:
+                binary, _, _, licenses = SEARCH_TOOLS[name]
+                prefix = name.removesuffix(".tar.gz")
+                for filename in (binary, *licenses):
+                    member = tf.getmember(f"{prefix}/{filename}")
+                    if not member.isfile():
+                        raise ValueError(f"Invalid search tool archive member: {filename}")
+                    data = tf.extractfile(member).read()
+                    if filename == binary:
+                        target = node_bin(dest) / binary
+                    else:
+                        target = dest / "search-tool-licenses" / binary / filename
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                    target.chmod(0o755 if filename == binary else 0o644)
+                return
+
             def members():
                 for member in tf:
                     _check_cancelled(self.cancel)
@@ -347,6 +390,9 @@ class Runtime:
 
     def unpack_agent(self) -> None:
         self.extract(NODE_FILE, "node", self.dest)
+        if self.has_search_tools:
+            for name, (binary, _, _, _) in SEARCH_TOOLS.items():
+                self.extract(name, binary, self.dest)
         # Keep the user archive isolated from the pinned binaries, including link targets.
         with tempfile.TemporaryDirectory(dir=self.dest) as tmp:
             self.extract("pi.tgz", "pi", Path(tmp))

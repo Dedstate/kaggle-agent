@@ -74,7 +74,7 @@ CPU checks passed with 32 tests and no skips. The standalone notebook ran `docto
 
 Use the same Launcher revision to prepare both stores and run the session. Record the Git commit, notebook SHA-256, both store manifests, NVIDIA driver version, input project, and exact prompt. Sampling can produce different answers even when the configuration is identical.
 
-**When to rebuild the runtime.** The root `package.json` and `package-lock.json` match Oppi’s `lock/` directory byte for byte. Rebuild Runtime when the Pi lock changes. The [UI lock](../agent/ui/package-lock.json) is for widget builds. The new Launcher also accepts the original v3 manifest with both locks.
+**When to rebuild the runtime.** The root `package.json` and `package-lock.json` match Oppi’s `lock/` directory byte for byte. Rebuild Runtime when the Pi lock changes. The [UI lock](../agent/ui/package-lock.json) is for widget builds. The new Launcher also accepts the original v3 manifest with both locks. Rebuild Runtime v3 once to bundle pinned fd 10.5.2 and ripgrep 16.0.0 (both upstream static x86-64 binaries, digest-checked at preparation and startup).
 
 **Upgrading from 1.x.** Build Runtime Store v3. You can reuse Model Store v2 if it contains the two GGUF files listed above. Run [the CPU preflight check](ACCEPTANCE.md#kaggle-acceptance) before switching to GPUs.
 

@@ -38,7 +38,7 @@ Watch Oppi write and run `scores.py`, then follow the conversation into the Pi t
 
 See the [session guide](docs/ARCHITECTURE.md) for project imports, keyboard shortcuts, and restoring a saved conversation.
 
-**Faster startup with an already verified store.** Chat uses full SHA-256 by default. For the exact private, immutable Model Store version you verified with doctor, set `WEIGHT_CHECK = "trusted"` to skip the extra 17.57 GB pass. Size and GGUF metadata checks cannot verify integrity. Switch back to `"full"` when inputs change. The new Launcher accepts existing Model v2 and Runtime v3 outputs. Rebuild only the Runtime to get the smaller archive.
+**Faster startup with an already verified store.** Chat uses full SHA-256 by default. For the exact private, immutable Model Store version you verified with doctor, set `WEIGHT_CHECK = "trusted"` to skip the extra 17.57 GB pass. Size and GGUF metadata checks cannot verify integrity. Switch back to `"full"` when inputs change. The new Launcher accepts existing Model v2 and Runtime v3 outputs. Rebuild only the Runtime to get its smaller Pi archive and bundled offline `fd` and `rg`. Existing Runtime v3 inputs still work, but may be missing those commands.
 
 After the first reply, run `session.timings()`. See [the two-T4 measurement protocol](docs/STARTUP.md) for the automated first-answer test, parallel hashing, mmap, warmup and the [local Runtime measurements](docs/STARTUP.md#local-validation).
 

@@ -47,7 +47,7 @@ jobs:
           retention-days: 7
 
   attach:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[refresh-2.2.0]'))
     needs: cpu
     runs-on: ubuntu-24.04
     permissions:
@@ -57,7 +57,19 @@ jobs:
         with:
           name: Kaggle_Launcher
       - name: Attach both notebooks to the published release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$TAG" Kaggle_Launcher.ipynb Kaggle_Control.ipynb --repo "$GITHUB_REPOSITORY"
+      - name: Refresh the 2.2.0 Launcher (explicit maintenance push)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload 2.2.0 Kaggle_Launcher.ipynb --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view 2.2.0 --repo "$GITHUB_REPOSITORY" --json body --jq .body > release-notes.md
+          if ! grep -Fq "$GITHUB_SHA" release-notes.md; then
+            printf '\n\n### Launcher refresh\n\nThe standalone Launcher was rebuilt from [%s](https://github.com/%s/commit/%s). It includes pinned offline fd 10.5.2 and ripgrep 16.0.0. Rebuild Runtime Store v3 once on CPU to install both tools; Model Store v2 is unchanged. The original source tag and comparison Control notebook are retained.\n' "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> release-notes.md
+            gh release edit 2.2.0 --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          fi

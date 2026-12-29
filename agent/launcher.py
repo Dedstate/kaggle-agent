@@ -91,8 +91,17 @@ def _doctor(inputs: Path, work: Path) -> None:
     subprocess.run(
         [binary, "--version"], env=server_env(binary), timeout=VERSION_TIMEOUT, check=True
     )
+    config = configure(work / "runtime", work / "probe", 1)
     with measure(times, "pi_preflight"):
-        preflight(*configure(work / "runtime", work / "probe", 1))
+        preflight(*config)
+    for tool in ("fd", "rg"):
+        executable = shutil.which(tool, path=config[2]["PATH"])
+        if executable is None:
+            print(f"{tool} not found. Rebuild Runtime Store for offline search tools.")
+        else:
+            subprocess.run(
+                [executable, "--version"], env=config[2], timeout=VERSION_TIMEOUT, check=True
+            )
     print(f"Pi {PI_VERSION} + Oppi READY")
     if paths:
         print("Verified", paths)

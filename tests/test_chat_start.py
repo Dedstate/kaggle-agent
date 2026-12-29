@@ -100,6 +100,41 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             rt.extract("pi.tgz", "pi", dest)
 
+    def test_offline_search_tool_archives(self):
+        specs = {}
+        for binary in ("fd", "rg"):
+            name = f"{binary}-test.tar.gz"
+            archive = self.root / name
+            with tarfile.open(archive, "w:gz") as tf:
+                for filename, payload in ((binary, b"binary"), ("LICENSE", b"license")):
+                    member = tarfile.TarInfo(f"{name.removesuffix('.tar.gz')}/{filename}")
+                    member.size = len(payload)
+                    tf.addfile(member, io.BytesIO(payload))
+            specs[name] = (binary, "unused", stores.sha(archive), ("LICENSE",))
+        files = {"pi.tgz": "unused", **{name: spec[2] for name, spec in specs.items()}}
+        manifest = self.root / stores.RUNTIME_MANIFEST
+        with patch.object(stores, "SEARCH_TOOLS", specs):
+            stores.write_json(manifest, dict(locks=stores.locks(), files=files))
+            dest = self.root / "new"
+            rt = stores.Runtime(self.root, dest, {}, threading.Event())
+            self.assertTrue(rt.has_search_tools)
+            for name, (binary, _, _, _) in specs.items():
+                rt.extract(name, binary, dest)
+                path = stores.node_bin(dest) / binary
+                self.assertEqual(path.read_bytes(), b"binary")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+                self.assertEqual((dest / "search-tool-licenses" / binary / "LICENSE").read_bytes(), b"license")
+            first = next(iter(specs))
+            (self.root / first).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                rt.extract(first, "test", dest)
+            del files[first]
+            stores.write_json(manifest, dict(locks=stores.locks(), files=files))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                stores.Runtime(self.root, self.root / "partial", {}, threading.Event())
+            stores.write_json(manifest, dict(locks=stores.locks(), files={"pi.tgz": "unused"}))
+            self.assertFalse(stores.Runtime(self.root, self.root / "legacy", {}, threading.Event()).has_search_tools)
+
     def test_pipeline_and_interrupt(self):
         # Preflight depends on workspace and Pi, but must overlap a loading server.
         loading = threading.Event()
