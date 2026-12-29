@@ -13,6 +13,10 @@ The target is a 256K context window on two Kaggle T4s. The CPU and browser check
 | Chromium · simulated Jupyter transport and model responses | The widget exchanged binary frames and acknowledgments, displayed file writes, reopened history, and interrupted a response. |
 | Kaggle · 2 × T4 · 256K · F16 KV cache | Generation quality, VRAM use, and throughput have yet to be measured with this profile. |
 
+## 2.2.0 chat startup
+
+See [startup measurements and the Kaggle protocol](STARTUP.md) for Runtime extraction results and the first-answer test. The next section describes the older 2.1.0 loader.
+
 ## 2.1.0 startup measurements
 
 The median time to unpack a real Runtime v3 and hash two sparse files fell from **30.830 s to 14.778 s** on this CPU host. This measures part of startup. Kaggle Input throughput, actual GGUF metadata parsing and GPU inference are outside the comparison.
@@ -44,7 +48,7 @@ The Launcher discovers both manifests in one traversal. It hashes each complete 
 
 ### Measuring a real Kaggle session
 
-Record the printed `code_load` and stage timings. After the first complete answer, run `session.timings()` in a new cell before finishing. Values are seconds except `prefill_tokens`. No synthetic generation runs at startup.
+For the new Launcher follow [the paired comparison](STARTUP.md#run-a-paired-test). For 2.1.0 record the printed `code_load` and stage timings. After the first complete answer, run `session.timings()` in a new cell before finishing. Values are seconds except `prefill_tokens`. No synthetic generation runs at startup.
 
 - `runtime_unpack` covers archive checks and extraction. `weights_sha256` covers both files. `gguf_metadata` is separate. `stores_wall` measures the overlapping work.
 - `pi_preflight` covers the configuration check. `server_ready` ends once health and model identity pass.
@@ -70,7 +74,7 @@ CPU checks passed with 32 tests and no skips. The standalone notebook ran `docto
 
 Use the same Launcher revision to prepare both stores and run the session. Record the Git commit, notebook SHA-256, both store manifests, NVIDIA driver version, input project, and exact prompt. Sampling can produce different answers even when the configuration is identical.
 
-**When to rebuild the runtime.** The root `package.json` and `package-lock.json` match Oppi’s `lock/` directory byte for byte. The terminal uses a [separate lockfile](../agent/ui/package-lock.json). Rebuild the Runtime Store if either lockfile changes.
+**When to rebuild the runtime.** The root `package.json` and `package-lock.json` match Oppi’s `lock/` directory byte for byte. Rebuild Runtime when the Pi lock changes. The [UI lock](../agent/ui/package-lock.json) is for widget builds. The new Launcher also accepts the original v3 manifest with both locks.
 
 **Upgrading from 1.x.** Build Runtime Store v3. You can reuse Model Store v2 if it contains the two GGUF files listed above. Run [the CPU preflight check](ACCEPTANCE.md#kaggle-acceptance) before switching to GPUs.
 

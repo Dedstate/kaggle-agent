@@ -8,12 +8,12 @@ Chat and the terminal are two views of the same Pi session. You can ask for a ch
 
 | `ACTION` | What you supply | What you get |
 | --- | --- | --- |
-| `"runtime"` | Internet access for the pinned downloads and npm packages | Runtime Store with Node.js, CUDA libraries, llama.cpp, Pi, terminal assets, and `runtime-v3.json` |
+| `"runtime"` | Internet access for the pinned downloads and npm packages | Runtime Store with Node.js, CUDA libraries, llama.cpp, Pi, and `runtime-v3.json` |
 | `"model"` | Internet access for two GGUF files from the same Meta revision | Model Store with the target model, the DFlash-2 draft model, and `model-v2.json` |
 | `"doctor"` | Runtime Store and, optionally, Model Store | The server version, a Pi configuration check over RPC, and verification of any attached model files |
 | `"chat"` | Both stores, two T4s, and an optional project or saved session | A workspace, a local inference server, and an interactive Pi session |
 
-The [Launcher](../agent/launcher.py) unpacks the runtime into a temporary directory and reads the weights directly from the attached Model Store. The [store loader](../agent/stores.py) checks file hashes. The [GGUF validator](../agent/gguf.py) checks the architecture, vocabulary, dimensions, and DFlash-2 settings. Startup stops if the draft model is missing or incompatible.
+The [Launcher](../agent/launcher.py) unpacks the runtime into a temporary directory and reads the weights directly from the attached Model Store. The [store loader](../agent/stores.py) always checks the Runtime archives and defaults to complete SHA-256 verification of both weights. [Trusted mode](STARTUP.md#choose-a-verification-mode) explicitly skips weight integrity checks. The Launcher supplies the built widget. Pi preflight can run while llama-server loads, and the widget opens after both succeed. The [GGUF validator](../agent/gguf.py) checks the architecture, vocabulary, dimensions, and DFlash-2 settings. Startup stops if the draft model is missing or incompatible.
 
 ## Open a project
 
